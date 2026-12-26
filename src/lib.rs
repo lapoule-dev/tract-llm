@@ -5,7 +5,7 @@
 //! use tract_llm::{Engine, Model, Options, Request};
 //!
 //! let model = Model::load("model.nnef.tgz", "tokenizer.json", &Options::default())?;
-//! let engine = Engine::new(model);
+//! let engine = Engine::new(model)?;
 //! let answer = engine.generate(&Request::new("Once upon a time"), |text| {
 //!     print!("{text}");
 //!     std::ops::ControlFlow::Continue(())
@@ -14,6 +14,7 @@
 //! # Ok(()) }
 //! ```
 
+mod batch;
 #[cfg(feature = "template")]
 pub mod chat;
 mod draft;
@@ -23,13 +24,15 @@ pub mod grammar;
 pub mod model;
 pub mod prefix;
 pub mod sampler;
+mod scheduler;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod session;
+mod writer;
 
 #[cfg(feature = "template")]
 pub use chat::{ChatTemplate, Message};
-pub use engine::{Answer, Engine, Finish, Request, Stats};
+pub use engine::{Answer, Engine, Finish, Limits, Request, Stats};
 #[cfg(feature = "json")]
 pub use grammar::Grammar;
 pub use model::{Model, Options};

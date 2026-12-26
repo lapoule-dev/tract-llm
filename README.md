@@ -8,7 +8,7 @@ use tract_llm::{ChatTemplate, Engine, Grammar, Message, Model, Options, Request}
 
 let model = Model::load("model.nnef.tgz", "tokenizer.json", &Options::default())?;
 let template = ChatTemplate::guess(&model)?;
-let engine = Engine::new(model);
+let engine = Engine::new(model)?;
 
 let prompt = template.prompt(&[Message::new("user", "Tell me about Paris.")], Some(false))?;
 let request = Request { grammar: Some(Grammar::json_object()), ..Request::new(prompt) };
@@ -25,9 +25,14 @@ let answer = engine.generate(&request, |text| {
 - **Speculative decoding with no second model**: what followed the same words before, in the prompt
   or in the answer, is guessed to follow again, and checked several tokens at once. The answer is
   the same, token for token. See `Request::guesses`.
+- **Many requests at once.** A request joins those being answered as soon as there is room, and
+  leaves when it is over: `Engine::generate` may be called from any number of threads. The model
+  reads its weights once for all of them. Long prompts are read by parts, for the answers being
+  written never to stop for long. Each request gets the text it would get alone. See `Limits`.
 - **Keys and values grown in place**: writing a token does not copy those before.
 - **Prompts that start alike are read once.** A tree of the prompts seen keeps their keys and
-  values within a budget of memory, as the RadixAttention of SGLang does.
+  values within a budget of memory, as the RadixAttention of SGLang does. Requests that come
+  together and start alike wait for the first of them to read what they share.
 - **Answers held to a JSON schema**, a regular expression or a grammar. Tokens that can only be
   what they are do not wait for the model.
 - Temperature, top-k, top-p, min-p, repetition penalty, seed.
@@ -39,7 +44,7 @@ let answer = engine.generate(&request, |text| {
 cargo run --release --features server -- chat  model.nnef.tgz tokenizer.json
 cargo run --release --features server -- serve model.nnef.tgz tokenizer.json --listen 0.0.0.0:8080
 cargo run --release --features server -- ask   model.nnef.tgz tokenizer.json "Why is the sky blue?"
-cargo run --release --features server -- bench model.nnef.tgz tokenizer.json
+cargo run --release --features server -- bench model.nnef.tgz tokenizer.json --requests 8
 ```
 
 The server has no password: listen beyond `127.0.0.1` only on a network you trust.
@@ -59,20 +64,30 @@ The machine is shared, and slow or fast by the hour. llama.cpp has read 298 toke
 written 33.5 on another day, and in one round of the day of this table it wrote faster than
 tract-llm. Only compare numbers of the same table.
 
-SGLang and vLLM, the same day but not in turn, best of 2 or 3 runs, one for 8 requests:
+The four of them another day, in tokens per second for all the requests together, each request with
+512 tokens to read and 64 to write. tract-llm and llama.cpp: median (lowest to highest) of 4 runs
+spread between the others, which ran once:
 
-| | read | write | write, 8 requests at once |
-|---|---|---|---|
-| SGLang, weights in 8 bits | 601 | 9.2 | 62 |
-| SGLang, weights in 16 bits | 708 | 5.5 | 34 |
-| vLLM, weights in 8 bits | 608 | 18.5 | 47 |
-| vLLM, weights in 4 bits (AWQ) | 449 | 13.6 | 60 |
-| vLLM, weights in 16 bits | 964 | 6.9 | 74 |
-| tract-llm, weights in Q4_0 | 248 to 376 | 22.7 to 29.5 | one at a time |
+| | read, 1 request | write, 1 request | read, 8 requests | write, 8 requests |
+|---|---|---|---|---|
+| tract-llm, weights in Q4_0 | 297 (259 to 397) | **28.2** (25.3 to 31.5) | 311 (277 to 370) | 58.0 (52.8 to 67.3) |
+| llama.cpp on huge pages, Q4_0 | 188 (183 to 295) | 18.4 (18.1 to 23.4) | 184 (183 to 224) | 46.4 (44.5 to 62.0) |
+| SGLang, 8 bits | 596 | 9.6 | 691 | 58.9 |
+| vLLM, 8 bits | 891 | 9.6 | 668 | 43.2 |
+| vLLM, 4 bits (AWQ) | 454 | 14.0 | 460 | 69.6 |
+| vLLM, 16 bits | **1033** | 11.5 | **1120** | **77.5** |
 
-**Both read a prompt about twice as fast or more, and serve several requests much faster**: tract-llm
-answers them one after the other. vLLM ran without its warm-up (`enable_jit_warmup=False`), which
-takes more memory than the 16 GB of this machine.
+**vLLM and SGLang read a prompt two to three times as fast, and vLLM writes 8 answers faster**;
+tract-llm writes one answer faster than any. vLLM ran without its warm-up
+(`enable_jit_warmup=False`), which takes more memory than the 16 GB of this machine.
+
+Through the server, on short questions with answers of 100 tokens, all sent at once:
+
+| requests at once | written per second, in all | between two tokens of an answer, median |
+|---|---|---|
+| 1 | 31 | 30 ms |
+| 8 | 87 | 85 ms |
+| 16 | 135 | 112 ms |
 
 Guessing, on answers of 76 to 220 tokens, twice each:
 
@@ -90,7 +105,8 @@ in 32, see `Options::f32`. Nothing was measured on ARM yet: its kernels are test
 ## What it does not do yet
 
 - Models are read in the NNEF of tract only, not in GGUF.
-- Requests are answered one at a time: no continuous batching.
+- Models whose attention looks back a fixed number of tokens only are answered one request at a time.
+- Beyond `Limits::caches`, requests wait: none of those being answered is put aside for another.
 - No draft model for the speculative decoding, no tools, no LoRA.
 - No GPU: the CUDA and Metal of tract are not used.
 

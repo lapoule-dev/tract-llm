@@ -13,7 +13,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -23,13 +23,11 @@ pub struct Server {
     pub engine: Engine,
     pub template: ChatTemplate,
     pub name: String,
-    turn: Arc<Semaphore>,
 }
 
 impl Server {
     pub fn new(engine: Engine, template: ChatTemplate, name: impl Into<String>) -> Server {
-        // One answer at a time, in the order of the requests: each has all the threads.
-        Server { engine, template, name: name.into(), turn: Arc::new(Semaphore::new(1)) }
+        Server { engine, template, name: name.into() }
     }
 
     /// The routes, to serve or to add to those of an application.
@@ -175,19 +173,15 @@ fn usage(answer: &Answer) -> Value {
     })
 }
 
-/// Runs a request on a thread of its own, once its turn comes.
+/// Waits for the answer on a thread of its own.
 async fn run(
     server: Arc<Server>,
     request: Request,
     on_text: impl FnMut(&str) -> ControlFlow<()> + Send + 'static,
 ) -> Result<Answer> {
-    let turn = server.turn.clone().acquire_owned().await?;
-    tokio::task::spawn_blocking(move || {
-        let _turn = turn;
-        server.engine.generate(&request, on_text)
-    })
-    .await
-    .map_err(|e| anyhow!(e))?
+    tokio::task::spawn_blocking(move || server.engine.generate(&request, on_text))
+        .await
+        .map_err(|e| anyhow!(e))?
 }
 
 async fn models(State(server): State<Arc<Server>>) -> Json<Value> {
