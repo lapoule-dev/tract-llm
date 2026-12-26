@@ -1,0 +1,10 @@
+[submodule "reference/vllm"]
+	path = reference/vllm
+	url = https://github.com/vllm-project/vllm
+	shallow = true
+	update = none
+[submodule "reference/sglang"]
+	path = reference/sglang
+	url = https://github.com/sgl-project/sglang
+	shallow = true
+	update = none

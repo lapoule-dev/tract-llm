@@ -115,6 +115,16 @@ The tests of `tests/model.rs` need a model, Qwen3 or another in ChatML, and are 
 
 The code is in Rust. The kernels of tract are in assembly, which needs a C compiler to build.
 
+## Reference
+
+vLLM and SGLang are what this crate measures itself against. Their sources are submodules, at the
+versions measured, to read and to compare with: nothing is built from them, and neither a clone nor
+cargo fetches them. To have them:
+
+```sh
+git submodule update --init --checkout
+```
+
 ## Licence
 
 MIT, see `LICENSE`. tract is under its own: MIT or Apache 2.0.
