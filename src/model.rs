@@ -46,6 +46,11 @@ pub struct Model {
     pub(crate) head: Option<Arc<TypedRunnableModel>>,
     pub(crate) executor: Executor,
     pub(crate) chunk: usize,
+    /// Whether several sequences can go through it together: it then takes the positions of the
+    /// tokens beside them.
+    pub(crate) shares: bool,
+    /// Bytes of keys and values that a token takes at work.
+    pub(crate) position_bytes: usize,
     /// The type the model computes its keys and values in, by attention. Past prompts are kept in
     /// it: rounding them further would change the answers.
     pub(crate) cache_types: Vec<DatumType>,
@@ -91,15 +96,15 @@ impl Model {
             .and_then(|v| v.to_usize().ok())
             .context("The size of the vocabulary is not in the model")?;
         let head = cut_head(&mut model)?;
-        let model = prepare(model, options)?;
+        let (model, shares) = prepare(model, options, head.is_some())?;
         ensure!(
-            model.input_outlets()?.len() == 1,
+            model.input_outlets()?.len() == 1 + shares as usize,
             "Only the tokens may be left to give to the model once its caches are found: {:?}",
             model.input_outlets()?.iter().map(|i| &model.node(i.node).name).collect::<Vec<_>>()
         );
-        let cache_types = cache_types(&model)?;
+        let (cache_types, position_bytes) = caches(&model)?;
         let token_type = model.input_fact(0)?.datum_type;
-        let head = head.map(|head| prepare(head, options)?.into_runnable()).transpose()?;
+        let head = head.map(|head| prepare(head, options, false)?.0.into_runnable()).transpose()?;
         let executor = match options.threads {
             1 => Executor::SingleThread,
             n => Executor::multithread_with_name(n, "tract-llm"),
@@ -111,6 +116,8 @@ impl Model {
             head,
             executor,
             chunk: options.chunk,
+            shares,
+            position_bytes,
             cache_types,
             token_type,
             vocabulary,
@@ -118,6 +125,12 @@ impl Model {
             #[cfg(feature = "json")]
             parsers: Default::default(),
         }))
+    }
+
+    /// Whether several sequences can go through the model together. If not, an [`crate::Engine`]
+    /// answers one request after the other.
+    pub fn shares(&self) -> bool {
+        self.shares
     }
 
     /// Scores the model gives, which may be more than the tokenizer has tokens.
@@ -152,9 +165,16 @@ impl Model {
         let tensor = Tensor::from_shape(&[1, tokens.len()], &tokens)?;
         Ok(tensor.cast_to_dt(self.token_type)?.into_owned().into_tvalue())
     }
+
+    pub(crate) fn positions(&self, positions: Vec<i64>) -> Result<TValue> {
+        let dt = self.plan.model().input_fact(1)?.datum_type;
+        Ok(tensor1(&positions).cast_to_dt(dt)?.into_owned().into_tvalue())
+    }
 }
 
-fn prepare(mut model: TypedModel, options: &Options) -> Result<TypedModel> {
+/// Optimizes a model for this processor, and to take several sequences together if `share` is asked
+/// and it can: tells whether it does.
+fn prepare(mut model: TypedModel, options: &Options, share: bool) -> Result<(TypedModel, bool)> {
     model.declutter()?;
     get_transform("transformers_detect_all")?
         .context("No such transform")?
@@ -165,8 +185,19 @@ fn prepare(mut model: TypedModel, options: &Options) -> Result<TypedModel> {
         get_transform("f16_to_f32")?.context("No such transform")?.transform(&mut model)?;
         model.declutter()?;
     }
+    let mut shares = false;
+    if share {
+        // A model whose attention does not look at all that comes before cannot, and stays as it is.
+        let mut several = model.clone();
+        let transform = get_transform("several_sequences")?.context("No such transform")?;
+        if transform.transform(&mut several).is_ok() {
+            (model, shares) = (several, true);
+        }
+    }
     let int8 = if options.int8 { "true" } else { "false" };
-    KnobScope::for_prepare([("TRACT_Q40_INT8", int8)])?.enter(|| model.into_optimized())
+    let model =
+        KnobScope::for_prepare([("TRACT_Q40_INT8", int8)])?.enter(|| model.into_optimized())?;
+    Ok((model, shares))
 }
 
 /// Models made to write token by token drop all but the last one before the scores, which are
@@ -237,17 +268,21 @@ fn nnef() -> tract_nnef::framework::Nnef {
     tract_nnef::nnef().with_tract_resource().with_tract_transformers()
 }
 
-/// Checks that every state of the model is a cache we can cut, copy and extend.
-fn cache_types(model: &TypedModel) -> Result<Vec<DatumType>> {
-    let mut types = vec![];
+/// Checks that every state of the model is a cache we can cut, copy and extend. Tells the types of
+/// their keys and values, and the bytes that each position takes in all.
+fn caches(model: &TypedModel) -> Result<(Vec<DatumType>, usize)> {
+    let (mut types, mut bytes) = (vec![], 0);
     for node in model.nodes() {
-        if node.op_is::<InPlaceKvSdpa>() {
+        if let Some(op) = node.op_as::<InPlaceKvSdpa>() {
             let keys: &TypedFact = model.outlet_fact(node.inputs[1])?;
             types.push(keys.datum_type);
+            let width = keys.shape.iter().enumerate().filter(|(axis, _)| *axis != op.axis);
+            let width = width.map(|(_, dim)| Ok(dim.to_usize()?)).product::<Result<usize>>()?;
+            bytes += 2 * width * size_of::<f32>();
         } else if node.op.state(&tract_nnef::internal::EvalContext::out_of_plan())?.is_some() {
             anyhow::bail!("{node} has a state that is not the cache of an attention");
         }
     }
     ensure!(!types.is_empty(), "No attention with a cache was found in the model");
-    Ok(types)
+    Ok((types, bytes))
 }

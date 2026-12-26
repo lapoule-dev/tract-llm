@@ -1871,7 +1871,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 [[package]]
 name = "tract-core"
 version = "0.23.13-pre"
-source = "git+https://github.com/valdo404/tract?branch=perf%2Ffew-columns#5df93b178aa9d5cdaeaa5d3eff11625d30e1b2af"
+source = "git+https://github.com/valdo404/tract?branch=perf%2Fseveral-sequences#470e64eda6f8dc765ee68e1ea10ff42561c292b4"
 dependencies = [
  "anyhow",
  "anymap3",
@@ -1900,7 +1900,7 @@ dependencies = [
 [[package]]
 name = "tract-data"
 version = "0.23.13-pre"
-source = "git+https://github.com/valdo404/tract?branch=perf%2Ffew-columns#5df93b178aa9d5cdaeaa5d3eff11625d30e1b2af"
+source = "git+https://github.com/valdo404/tract?branch=perf%2Fseveral-sequences#470e64eda6f8dc765ee68e1ea10ff42561c292b4"
 dependencies = [
  "anyhow",
  "downcast-rs",
@@ -1927,7 +1927,7 @@ dependencies = [
 [[package]]
 name = "tract-linalg"
 version = "0.23.13-pre"
-source = "git+https://github.com/valdo404/tract?branch=perf%2Ffew-columns#5df93b178aa9d5cdaeaa5d3eff11625d30e1b2af"
+source = "git+https://github.com/valdo404/tract?branch=perf%2Fseveral-sequences#470e64eda6f8dc765ee68e1ea10ff42561c292b4"
 dependencies = [
  "byteorder",
  "cc",
@@ -1972,7 +1972,7 @@ dependencies = [
 [[package]]
 name = "tract-nnef"
 version = "0.23.13-pre"
-source = "git+https://github.com/valdo404/tract?branch=perf%2Ffew-columns#5df93b178aa9d5cdaeaa5d3eff11625d30e1b2af"
+source = "git+https://github.com/valdo404/tract?branch=perf%2Fseveral-sequences#470e64eda6f8dc765ee68e1ea10ff42561c292b4"
 dependencies = [
  "byteorder",
  "erased-serde",
@@ -1991,7 +1991,7 @@ dependencies = [
 [[package]]
 name = "tract-transformers"
 version = "0.23.13-pre"
-source = "git+https://github.com/valdo404/tract?branch=perf%2Ffew-columns#5df93b178aa9d5cdaeaa5d3eff11625d30e1b2af"
+source = "git+https://github.com/valdo404/tract?branch=perf%2Fseveral-sequences#470e64eda6f8dc765ee68e1ea10ff42561c292b4"
 dependencies = [
  "float-ord",
  "rayon",

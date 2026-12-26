@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 use serde_json::{Value, json};
-use tract_llm::{Answer, Engine, Finish, Grammar, Model, Options, Request, Sampling};
+use tract_llm::{Answer, Engine, Finish, Grammar, Limits, Model, Options, Request, Sampling};
 
 fn model() -> Option<Arc<Model>> {
     static MODEL: OnceLock<Option<Arc<Model>>> = OnceLock::new();
@@ -48,7 +48,7 @@ const SYSTEM: &str = "You are the guide of a small museum of clocks in Besançon
 #[test]
 fn known_starts_are_reused_and_change_nothing() {
     let Some(model) = model() else { return };
-    let engine = Engine::new(model.clone());
+    let engine = Engine::new(model.clone()).unwrap();
     let a = turn(SYSTEM, "What is the oldest clock here made of?");
     let b = turn(SYSTEM, "Which town are we in?");
     let first = ask(&engine, &a, 24, None);
@@ -60,7 +60,12 @@ fn known_starts_are_reused_and_change_nothing() {
     let again = ask(&engine, &a, 24, None);
     assert_eq!(again.stats.reused, again.stats.prompt - 1);
     assert_eq!(again.text, first.text);
-    let alone = ask(&Engine::with_prefix_cache(model, 0), &b, 24, None);
+    let alone = ask(
+        &Engine::with_limits(model, &Limits { prefixes: 0, ..Default::default() }).unwrap(),
+        &b,
+        24,
+        None,
+    );
     assert_eq!(alone.stats.reused, 0);
     assert_eq!(alone.text, second.text);
 }
@@ -68,7 +73,7 @@ fn known_starts_are_reused_and_change_nothing() {
 #[test]
 fn json_follows_its_schema() {
     let Some(model) = model() else { return };
-    let engine = Engine::new(model);
+    let engine = Engine::new(model).unwrap();
     let schema = json!({
         "type": "object",
         "properties": {
@@ -94,7 +99,7 @@ fn json_follows_its_schema() {
 #[test]
 fn regular_expressions_hold_and_bad_grammars_are_refused() {
     let Some(model) = model() else { return };
-    let engine = Engine::new(model);
+    let engine = Engine::new(model).unwrap();
     let prompt = turn("Answer.", "When did the French Revolution begin?");
     let answer = ask(&engine, &prompt, 20, Some(Grammar::Regex("[0-9]{4}".into())));
     assert_eq!((answer.text.as_str(), answer.finish), ("1789", Finish::Stop));
@@ -108,11 +113,13 @@ fn regular_expressions_hold_and_bad_grammars_are_refused() {
 #[test]
 fn answers_stop_when_told_to() {
     let Some(model) = model() else { return };
-    let engine = Engine::new(model);
+    let engine = Engine::new(model).unwrap();
     let prompt = turn("Answer.", "Count from 1 to 100.");
     let request = Request::new(prompt.clone());
     let answer = engine.generate(&request, |_| ControlFlow::Break(())).unwrap();
     assert_eq!((answer.finish, answer.tokens.len()), (Finish::Cancelled, 1));
+    // Not at the end of the hundreds of tokens it would have.
+    assert!(answer.stats.writing.as_secs_f32() < 2., "{:?}", answer.stats);
     let answer = ask(&engine, &prompt, 7, None);
     assert_eq!((answer.finish, answer.tokens.len()), (Finish::Length, 7));
 }
@@ -135,7 +142,7 @@ fn guesses_change_nothing_to_the_answers() {
         (Sampling::default(), Some(Grammar::JsonSchema(names))),
     ] {
         let answer = |guesses: usize, max_tokens: usize| {
-            let engine = Engine::new(model.clone());
+            let engine = Engine::new(model.clone()).unwrap();
             let (sampling, grammar) = (sampling.clone(), grammar.clone());
             let request =
                 Request { guesses, max_tokens, sampling, grammar, ..Request::new(prompt.clone()) };
@@ -153,4 +160,94 @@ fn guesses_change_nothing_to_the_answers() {
             assert!(grammar.is_some() || guessed.stats.right > 10, "{:?}", guessed.stats);
         }
     }
+}
+
+/// Requests that go through the model together get what each gets alone, whatever the length of
+/// their prompts, their form, and when they come.
+#[test]
+fn requests_together_get_what_each_gets_alone() {
+    let Some(model) = model() else { return };
+    assert!(model.shares());
+    let clocks = "The clock has seventy dials and thirty thousand parts. ".repeat(12);
+    let year = Grammar::Regex("[0-9]{4}".into());
+    let drawn = Sampling { temperature: 0.7, top_p: 0.9, seed: 7, ..Default::default() };
+    let base = |prompt: String, max_tokens| Request { max_tokens, ..Request::new(prompt) };
+    let requests = [
+        base(turn("You repeat what you are given, word for word.", &clocks), 40),
+        base(turn(SYSTEM, "Which town are we in?"), 24),
+        Request {
+            grammar: Some(year),
+            ..base(turn("Answer.", "When did the French Revolution begin?"), 20)
+        },
+        Request { sampling: drawn, ..base(turn(SYSTEM, "What is a pendulum?"), 24) },
+        base(turn("Answer.", "Count from 1 to 100."), 7),
+    ];
+    let end = |_: &str| ControlFlow::Continue(());
+    let none = Limits { prefixes: 0, ..Default::default() };
+    let alone: Vec<Answer> = requests
+        .iter()
+        .map(|r| {
+            let engine = Engine::with_limits(model.clone(), &none).unwrap();
+            engine.generate(r, end).unwrap()
+        })
+        .collect();
+    // Room for all, for some, and for nearly no keys and values.
+    for limits in [
+        Limits::default(),
+        Limits { sequences: 2, share: 7, ..none.clone() },
+        Limits { caches: 1, ..none },
+    ] {
+        let engine = Engine::with_limits(model.clone(), &limits).unwrap();
+        for _ in 0..2 {
+            std::thread::scope(|scope| {
+                let running: Vec<_> = requests
+                    .iter()
+                    .map(|r| {
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                        scope.spawn(|| engine.generate(r, end).unwrap())
+                    })
+                    .collect();
+                for (running, alone) in running.into_iter().zip(&alone) {
+                    let together = running.join().unwrap();
+                    assert_eq!(together.text, alone.text, "{limits:?}");
+                    assert_eq!((&together.tokens, together.finish), (&alone.tokens, alone.finish));
+                }
+            });
+        }
+    }
+}
+
+/// Requests that come together with the same start read it once, those that come while it is being
+/// read included: it takes several turns.
+#[test]
+fn starts_shared_by_requests_at_once_are_read_once() {
+    let Some(model) = model() else { return };
+    let system = format!("{SYSTEM} {}", "The clock has seventy dials. ".repeat(130));
+    let engine = Engine::with_limits(model, &Limits { prefixes: 0, ..Default::default() }).unwrap();
+    let ask = |question: &str| ask(&engine, &turn(&system, question), 12, None);
+    let answers: Vec<Answer> = std::thread::scope(|scope| {
+        let questions = ["Which town are we in?", "What is a dial?", "How many dials?"];
+        let running = questions.map(|q| scope.spawn(move || ask(q)));
+        running.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    let read: usize = answers.iter().map(|a| a.stats.prompt - a.stats.reused).sum();
+    let prompt = answers[0].stats.prompt;
+    assert!(prompt > 600 && read < prompt + 60, "{read} tokens read, prompts of {prompt}");
+}
+
+/// A caller that leaves, or fails, is not waited for, and the others get their answers.
+#[test]
+fn a_caller_that_fails_leaves_the_others_alone() {
+    let Some(model) = model() else { return };
+    let engine = Engine::new(model).unwrap();
+    let prompt = turn("Answer.", "Count from 1 to 100.");
+    std::thread::scope(|scope| {
+        let fails = scope.spawn(|| engine.generate(&Request::new(&*prompt), |_| panic!("Gone")));
+        let other = ask(&engine, &turn("Answer.", "Count from 1 to 5."), 12, None);
+        assert_eq!(other.finish, Finish::Length);
+        assert!(fails.join().is_err());
+    });
+    let start = std::time::Instant::now();
+    ask(&engine, &prompt, 1, None);
+    assert!(start.elapsed().as_secs() < 5);
 }

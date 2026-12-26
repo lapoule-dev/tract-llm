@@ -1,16 +1,18 @@
-//! Prompts in, answers out: the caches, the choice of the tokens and the grammar put together.
+//! Prompts in, answers out, several at once.
 
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 
-use crate::draft::{Guess, Lookup};
-use crate::prefix::PrefixCache;
-use crate::sampler::Sampler;
-use crate::session::common;
-use crate::{Model, Sampling, Session};
+#[cfg(feature = "json")]
+use crate::grammar::Guide;
+use crate::scheduler::{Event, Job, Scheduler};
+use crate::{Model, Sampling};
 
 /// What to answer to, and how.
 #[derive(Clone, Debug)]
@@ -73,23 +75,62 @@ pub struct Answer {
     pub stats: Stats,
 }
 
-/// A model, and what it remembers from a request to the next.
-pub struct Engine {
-    model: Arc<Model>,
-    prefixes: Mutex<PrefixCache>,
-    idle: Mutex<Option<Session>>,
+/// What an engine may take on.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Answers written at the same time. More requests wait for one of them to end.
+    pub sequences: usize,
+    /// Bytes of keys and values of the sequences at work and of the last ones, at most. A request
+    /// that does not fit waits, unless it is alone.
+    pub caches: usize,
+    /// Bytes of keys and values of past prompts kept beside these.
+    pub prefixes: usize,
+    /// Tokens of a prompt read in one turn while answers are written: more of them read it sooner,
+    /// and hold the answers longer.
+    pub share: usize,
 }
 
-const PREFIX_BYTES: usize = 512 << 20;
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { sequences: 16, caches: 2 << 30, prefixes: 512 << 20, share: 64 }
+    }
+}
+
+/// A model at work on a thread of its own, and what it remembers from a request to the next.
+///
+/// Requests may come from several threads. They go through the model together.
+pub struct Engine {
+    model: Arc<Model>,
+    jobs: Option<Sender<Job>>,
+    worker: Option<JoinHandle<()>>,
+}
 
 impl Engine {
-    pub fn new(model: Arc<Model>) -> Engine {
-        Engine::with_prefix_cache(model, PREFIX_BYTES)
+    pub fn new(model: Arc<Model>) -> Result<Engine> {
+        Engine::with_limits(model, &Limits::default())
     }
 
-    /// Keeps to `bytes` of keys and values of past prompts, beside those of the last one.
-    pub fn with_prefix_cache(model: Arc<Model>, bytes: usize) -> Engine {
-        Engine { model, prefixes: Mutex::new(PrefixCache::new(bytes)), idle: Mutex::new(None) }
+    pub fn with_limits(model: Arc<Model>, limits: &Limits) -> Result<Engine> {
+        let (jobs, received) = channel::<Job>();
+        let (ready, is_ready) = channel();
+        let (shared, limits) = (model.clone(), limits.clone());
+        let worker = std::thread::Builder::new().name("tract-llm".into()).spawn(move || {
+            let mut scheduler = match Scheduler::new(&shared, &limits) {
+                Ok(scheduler) => scheduler,
+                Err(e) => return drop(ready.send(Err(e))),
+            };
+            let _ = ready.send(Ok(()));
+            // Until the engine is dropped.
+            while let Ok(job) = received.recv() {
+                scheduler.add(job);
+                while !scheduler.is_idle() {
+                    received.try_iter().for_each(|job| scheduler.add(job));
+                    scheduler.step();
+                }
+            }
+        })?;
+        is_ready.recv().context("The engine did not start")??;
+        Ok(Engine { model, jobs: Some(jobs), worker: Some(worker) })
     }
 
     pub fn model(&self) -> &Arc<Model> {
@@ -97,129 +138,62 @@ impl Engine {
     }
 
     /// Answers a request. `on_text` gets the text as it comes, and may stop it.
-    ///
-    /// Requests may come from several threads. They then share the processor.
     pub fn generate(
         &self,
         request: &Request,
-        on_text: impl FnMut(&str) -> ControlFlow<()>,
+        mut on_text: impl FnMut(&str) -> ControlFlow<()>,
     ) -> Result<Answer> {
         let start = Instant::now();
         let prompt = self.model.encode(&request.prompt)?;
         ensure!(!prompt.is_empty(), "An empty prompt");
-        let idle = self.idle.lock().unwrap().take();
-        let mut session = idle.map_or_else(|| Session::new(&self.model), Ok)?;
-        let reused = self.resume(&mut session, &prompt)?;
-        let answer = self.answer(&mut session, request, &prompt, reused, start, on_text)?;
-        let tokens = session.tokens().to_vec();
-        self.prefixes.lock().unwrap().insert(&tokens, |range| session.copy_out(range))?;
-        *self.idle.lock().unwrap() = Some(session);
-        Ok(answer)
-    }
-
-    /// Leaves in the session the longest known start of the prompt. Returns its length.
-    fn resume(&self, session: &mut Session, prompt: &[u32]) -> Result<usize> {
-        // The last token is run whatever happens: what comes next is told by its output.
-        let prompt = &prompt[..prompt.len() - 1];
-        let held = common(session.tokens(), prompt);
-        session.truncate(held);
-        let pieces = self.prefixes.lock().unwrap().find(prompt, held)?;
-        pieces.iter().try_for_each(|piece| session.copy_in(piece))?;
-        Ok(session.tokens().len())
-    }
-
-    fn answer(
-        &self,
-        session: &mut Session,
-        request: &Request,
-        prompt: &[u32],
-        reused: usize,
-        start: Instant,
-        mut on_text: impl FnMut(&str) -> ControlFlow<()>,
-    ) -> Result<Answer> {
         #[cfg(feature = "json")]
-        let mut guide = request
-            .grammar
-            .as_ref()
-            .map(|grammar| crate::grammar::Guide::new(&self.model, grammar))
-            .transpose()?;
-        let mut sampler = Sampler::new(&request.sampling);
-        let mut decoder = self.model.tokenizer.decode_stream(true);
-        let mut answer = Answer {
-            text: String::new(),
-            tokens: vec![],
-            finish: Finish::Length,
-            stats: Stats { prompt: prompt.len(), reused, ..Default::default() },
+        let guide = request.grammar.as_ref().map(|g| Guide::new(&self.model, g)).transpose()?;
+        let (events, received) = channel();
+        // Should `on_text` panic, this goes, and the answer ends.
+        let stop = Arc::new(AtomicBool::new(false));
+        let job = Job {
+            request: request.clone(),
+            prompt,
+            #[cfg(feature = "json")]
+            guide,
+            start,
+            events,
+            cancelled: Arc::downgrade(&stop),
         };
-        let guesses = if self.model.head.is_some() { request.guesses } else { 0 };
-        let mut lookup = Lookup::new(prompt);
-        // The scores of what comes after the known tokens, then after each guess. The first `right`
-        // guesses are known to be so.
-        let mut scores = session.feed_and_score(&prompt[reused..], 1)?;
-        let (mut guess, mut right) = (Guess::default(), 0);
-        let mut known = session.tokens().len();
-        answer.stats.reading = start.elapsed();
-        let writing = Instant::now();
-        'answer: while answer.tokens.len() < request.max_tokens {
-            #[cfg(feature = "json")]
-            if let Some(guide) = &mut guide {
-                guide.mask(&mut scores[right])?;
-            }
-            let token = sampler
-                .sample(&mut scores[right], lookup.tokens())
-                .ok_or_else(|| anyhow!("The model gave no token a score"))?;
-            if self.model.end_tokens().contains(&token) {
-                answer.finish = Finish::Stop;
-                break;
-            }
-            #[allow(unused_mut)]
-            let mut next = vec![token];
-            #[cfg(feature = "json")]
-            if let Some(guide) = &mut guide {
-                next.extend(guide.accept(token)?);
-            }
-            next.truncate(request.max_tokens - answer.tokens.len());
-            for token in &next {
-                answer.tokens.push(*token);
-                if let Some(text) = decoder.step(*token).map_err(|e| anyhow!(e))? {
-                    answer.text.push_str(&text);
-                    if on_text(&text).is_break() {
-                        answer.finish = Finish::Cancelled;
-                        break 'answer;
+        let jobs = self.jobs.as_ref().expect("Until it is dropped");
+        jobs.send(job).ok().context("The engine stopped")?;
+        // The text and the tokens the caller had when it stopped the answer: some more may come
+        // before the engine knows.
+        let (mut text, mut stopped) = (String::new(), None);
+        loop {
+            match received.recv().context("The engine stopped")? {
+                Event::Text(new, tokens) if stopped.is_none() => {
+                    text += &new;
+                    if on_text(&new).is_break() {
+                        stop.store(true, Ordering::Relaxed);
+                        stopped = Some(tokens);
                     }
                 }
-            }
-            #[cfg(feature = "json")]
-            if answer.tokens.len() < request.max_tokens
-                && guide.as_ref().is_some_and(|g| g.is_over())
-            {
-                answer.finish = Finish::Stop;
-                break;
-            }
-            lookup.extend(&next);
-            let taken = common(&next, &guess.tokens[right..]);
-            right += taken;
-            if taken == next.len() {
-                continue;
-            }
-            let left = request.max_tokens - answer.tokens.len();
-            if left > 0 {
-                // Wrong from there on, or past the guesses.
-                session.truncate(known + right);
-                answer.stats.right += right;
-                lookup.learn(&guess, right);
-                next.drain(..taken);
-                guess = lookup.guess(guesses.min(left - 1));
-                right = 0;
-                answer.stats.guessed += guess.tokens.len();
-                next.extend(&guess.tokens);
-                scores = session.feed_and_score(&next, guess.tokens.len() + 1)?;
-                known = session.tokens().len() - guess.tokens.len();
+                Event::Text(..) => (),
+                Event::End(answer) => {
+                    let mut answer = answer?;
+                    if let Some(tokens) = stopped {
+                        answer.tokens.truncate(tokens);
+                        answer.text = text;
+                        answer.finish = Finish::Cancelled;
+                    }
+                    return Ok(answer);
+                }
             }
         }
-        session.truncate(known + right);
-        answer.stats.right += right;
-        answer.stats.writing = writing.elapsed();
-        Ok(answer)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
