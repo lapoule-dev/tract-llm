@@ -66,14 +66,16 @@ enum Action {
 
 #[derive(Args)]
 struct Files {
-    /// The model, in the NNEF of tract.
+    /// The model, in GGUF or in the NNEF of tract.
     model: PathBuf,
-    /// Its `tokenizer.json`. A `tokenizer_config.json` next to it gives the chat template.
-    tokenizer: PathBuf,
+    /// Its `tokenizer.json`, for NNEF only. A `tokenizer_config.json` next to it gives the chat
+    /// template.
+    #[arg(long)]
+    tokenizer: Option<PathBuf>,
     /// All the cores by default.
     #[arg(long)]
     threads: Option<usize>,
-    /// Multiply 4-bit weights as floats: slower, and slightly more precise.
+    /// Multiply weights in 4 to 8 bits as floats: slower, and slightly more precise.
     #[arg(long)]
     no_int8: bool,
     /// Memory for the keys and values of past prompts, in MiB.
@@ -92,7 +94,10 @@ impl Files {
         let start = Instant::now();
         let mut options = Options { int8: !self.no_int8, ..Default::default() };
         options.threads = self.threads.unwrap_or(options.threads);
-        let model = Model::load(&self.model, &self.tokenizer, &options)?;
+        let model = match &self.tokenizer {
+            Some(tokenizer) => Model::load(&self.model, tokenizer, &options)?,
+            None => Model::load_gguf(&self.model, &options)?,
+        };
         eprintln!(
             "[loaded in {:.1} s, {} threads]",
             start.elapsed().as_secs_f64(),
@@ -108,8 +113,11 @@ impl Files {
     }
 
     fn template(&self, model: &Model) -> Result<ChatTemplate> {
-        let config = self.tokenizer.with_file_name("tokenizer_config.json");
-        if config.exists() { ChatTemplate::from_config(config) } else { ChatTemplate::guess(model) }
+        let config = self.tokenizer.as_ref().map(|t| t.with_file_name("tokenizer_config.json"));
+        match config.filter(|config| config.exists()) {
+            Some(config) => ChatTemplate::from_config(config),
+            None => ChatTemplate::guess(model),
+        }
     }
 }
 
@@ -251,7 +259,7 @@ fn serve(files: &Files, listen: &str) -> Result<()> {
     let engine = files.engine()?;
     let template = files.template(engine.model())?;
     let name = files.model.file_name().unwrap_or_default().to_string_lossy();
-    let name = name.split(".nnef").next().unwrap_or_default().to_string();
+    let name = name.split(".nnef").next().unwrap_or_default().trim_end_matches(".gguf").to_string();
     let router = Server::new(engine, template, name).router();
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(listen).await?;

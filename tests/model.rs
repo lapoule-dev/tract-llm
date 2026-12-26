@@ -1,5 +1,6 @@
-//! With a real model: `TRACT_LLM_MODEL` and `TRACT_LLM_TOKENIZER` say where its files are.
-//! Without them these tests are skipped, and say so.
+//! With a real model: `TRACT_LLM_MODEL` says where it is, in GGUF or in the NNEF of tract, and
+//! `TRACT_LLM_TOKENIZER` its `tokenizer.json` for the latter. Without a model these tests are
+//! skipped, and say so.
 
 use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
@@ -11,12 +12,18 @@ fn model() -> Option<Arc<Model>> {
     static MODEL: OnceLock<Option<Arc<Model>>> = OnceLock::new();
     MODEL
         .get_or_init(|| {
-            let files = ["TRACT_LLM_MODEL", "TRACT_LLM_TOKENIZER"].map(std::env::var_os);
-            let [Some(model), Some(tokenizer)] = files else {
-                eprintln!("SKIPPED: no TRACT_LLM_MODEL and TRACT_LLM_TOKENIZER");
+            let [model, tokenizer] =
+                ["TRACT_LLM_MODEL", "TRACT_LLM_TOKENIZER"].map(std::env::var_os);
+            let Some(model) = model else {
+                eprintln!("SKIPPED: no TRACT_LLM_MODEL");
                 return None;
             };
-            Some(Model::load(model, tokenizer, &Options::default()).unwrap())
+            let options = Options::default();
+            let model = match tokenizer {
+                Some(tokenizer) => Model::load(model, tokenizer, &options),
+                None => Model::load_gguf(model, &options),
+            };
+            Some(model.unwrap())
         })
         .clone()
 }
@@ -241,10 +248,12 @@ fn a_caller_that_fails_leaves_the_others_alone() {
     let Some(model) = model() else { return };
     let engine = Engine::new(model).unwrap();
     let prompt = turn("Answer.", "Count from 1 to 100.");
+    let short = turn("Answer.", "Count from 1 to 5.");
+    let alone = ask(&engine, &short, 12, None);
     std::thread::scope(|scope| {
         let fails = scope.spawn(|| engine.generate(&Request::new(&*prompt), |_| panic!("Gone")));
-        let other = ask(&engine, &turn("Answer.", "Count from 1 to 5."), 12, None);
-        assert_eq!(other.finish, Finish::Length);
+        let other = ask(&engine, &short, 12, None);
+        assert_eq!((other.finish, other.text), (alone.finish, alone.text));
         assert!(fails.join().is_err());
     });
     let start = std::time::Instant::now();

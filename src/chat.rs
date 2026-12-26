@@ -51,8 +51,14 @@ impl ChatTemplate {
         Ok(template)
     }
 
-    /// The form that the tokens of the model hint at, for want of a template.
+    /// The template that came with the model if there was one, or the form that its tokens hint at.
     pub fn guess(model: &Model) -> Result<ChatTemplate> {
+        if let Some(given) = &model.template {
+            let mut template = ChatTemplate::new(&given.source)?;
+            template.variables.insert("bos_token".into(), given.bos.clone().into());
+            template.variables.insert("eos_token".into(), given.eos.clone().into());
+            return Ok(template);
+        }
         model
             .tokenizer
             .token_to_id("<|im_start|>")

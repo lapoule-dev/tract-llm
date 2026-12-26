@@ -4,7 +4,7 @@
 //! # fn main() -> anyhow::Result<()> {
 //! use tract_llm::{Engine, Model, Options, Request};
 //!
-//! let model = Model::load("model.nnef.tgz", "tokenizer.json", &Options::default())?;
+//! let model = Model::load_gguf("model.gguf", &Options::default())?;
 //! let engine = Engine::new(model)?;
 //! let answer = engine.generate(&Request::new("Once upon a time"), |text| {
 //!     print!("{text}");
@@ -19,6 +19,7 @@ mod batch;
 pub mod chat;
 mod draft;
 pub mod engine;
+mod gguf;
 #[cfg(feature = "json")]
 pub mod grammar;
 pub mod model;

@@ -1871,7 +1871,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 [[package]]
 name = "tract-core"
 version = "0.23.13-pre"
-source = "git+https://github.com/valdo404/tract?branch=perf%2Fq40-chunks#78b7c93807accec8cd850ab276cfa074e3c90d98"
+source = "git+https://github.com/valdo404/tract?branch=perf%2Fggml-integers#95b9884649bb38df102dda8a1af8126c18fed3a3"
 dependencies = [
  "anyhow",
  "anymap3",
@@ -1900,7 +1900,7 @@ dependencies = [
 [[package]]
 name = "tract-data"
 version = "0.23.13-pre"
-source = "git+https://github.com/valdo404/tract?branch=perf%2Fq40-chunks#78b7c93807accec8cd850ab276cfa074e3c90d98"
+source = "git+https://github.com/valdo404/tract?branch=perf%2Fggml-integers#95b9884649bb38df102dda8a1af8126c18fed3a3"
 dependencies = [
  "anyhow",
  "downcast-rs",
@@ -1927,7 +1927,7 @@ dependencies = [
 [[package]]
 name = "tract-linalg"
 version = "0.23.13-pre"
-source = "git+https://github.com/valdo404/tract?branch=perf%2Fq40-chunks#78b7c93807accec8cd850ab276cfa074e3c90d98"
+source = "git+https://github.com/valdo404/tract?branch=perf%2Fggml-integers#95b9884649bb38df102dda8a1af8126c18fed3a3"
 dependencies = [
  "byteorder",
  "cc",
@@ -1972,7 +1972,7 @@ dependencies = [
 [[package]]
 name = "tract-nnef"
 version = "0.23.13-pre"
-source = "git+https://github.com/valdo404/tract?branch=perf%2Fq40-chunks#78b7c93807accec8cd850ab276cfa074e3c90d98"
+source = "git+https://github.com/valdo404/tract?branch=perf%2Fggml-integers#95b9884649bb38df102dda8a1af8126c18fed3a3"
 dependencies = [
  "byteorder",
  "erased-serde",
@@ -1991,7 +1991,7 @@ dependencies = [
 [[package]]
 name = "tract-transformers"
 version = "0.23.13-pre"
-source = "git+https://github.com/valdo404/tract?branch=perf%2Fq40-chunks#78b7c93807accec8cd850ab276cfa074e3c90d98"
+source = "git+https://github.com/valdo404/tract?branch=perf%2Fggml-integers#95b9884649bb38df102dda8a1af8126c18fed3a3"
 dependencies = [
  "float-ord",
  "rayon",
