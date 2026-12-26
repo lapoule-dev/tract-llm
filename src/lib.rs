@@ -35,7 +35,7 @@ mod writer;
 pub use chat::{ChatTemplate, Message};
 pub use engine::{Answer, Engine, Finish, Limits, Request, Stats};
 #[cfg(feature = "json")]
-pub use grammar::Grammar;
+pub use grammar::{Grammar, Tag, Tagged};
 pub use model::{Model, Options};
 pub use sampler::Sampling;
 pub use session::Session;

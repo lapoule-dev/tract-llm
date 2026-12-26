@@ -9,8 +9,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 
-#[cfg(feature = "json")]
-use crate::grammar::Guide;
 use crate::scheduler::{Event, Job, Scheduler};
 use crate::{Model, Sampling};
 
@@ -25,6 +23,12 @@ pub struct Request {
     pub guesses: usize,
     #[cfg(feature = "json")]
     pub grammar: Option<crate::Grammar>,
+    /// Let the model reason first, between `<think>` and `</think>`, where the grammar does not
+    /// hold. The prompt may have opened this reasoning.
+    #[cfg(feature = "json")]
+    pub think: bool,
+    /// Tell the special tokens in the text. Some models write their calls to tools with them.
+    pub special: bool,
 }
 
 impl Request {
@@ -36,6 +40,9 @@ impl Request {
             guesses: 31,
             #[cfg(feature = "json")]
             grammar: None,
+            #[cfg(feature = "json")]
+            think: false,
+            special: false,
         }
     }
 }
@@ -147,7 +154,11 @@ impl Engine {
         let prompt = self.model.encode(&request.prompt)?;
         ensure!(!prompt.is_empty(), "An empty prompt");
         #[cfg(feature = "json")]
-        let guide = request.grammar.as_ref().map(|g| Guide::new(&self.model, g)).transpose()?;
+        let guide = request
+            .grammar
+            .as_ref()
+            .map(|g| self.model.parsers()?.guide(g, request.think, &request.prompt))
+            .transpose()?;
         let (events, received) = channel();
         // Should `on_text` panic, this goes, and the answer ends.
         let stop = Arc::new(AtomicBool::new(false));

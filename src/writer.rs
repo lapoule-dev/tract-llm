@@ -54,7 +54,7 @@ impl<'m> Writer<'m> {
         Writer {
             model,
             sampler: Sampler::new(&request.sampling),
-            decoder: model.tokenizer.decode_stream(true),
+            decoder: model.tokenizer.decode_stream(!request.special),
             #[cfg(feature = "json")]
             guide,
             lookup: Lookup::new(prompt),
