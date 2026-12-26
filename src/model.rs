@@ -27,6 +27,9 @@ pub struct Options {
     /// Compute in 32 bits what the model says to compute in 16. Processors with no arithmetic in 16
     /// bits, most of those of PCs, spend more time converting than computing.
     pub f32: bool,
+    /// Hold keys and values in 16 bits rather than 32: half the memory to keep, and to read again
+    /// for each token.
+    pub half_caches: bool,
     /// Tokens of a prompt that go through the model together.
     pub chunk: usize,
 }
@@ -34,7 +37,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Options { threads, int8: true, f32: true, chunk: 512 }
+        Options { threads, int8: true, f32: true, half_caches: true, chunk: 512 }
     }
 }
 
@@ -194,9 +197,9 @@ fn prepare(mut model: TypedModel, options: &Options, share: bool) -> Result<(Typ
             (model, shares) = (several, true);
         }
     }
-    let int8 = if options.int8 { "true" } else { "false" };
-    let model =
-        KnobScope::for_prepare([("TRACT_Q40_INT8", int8)])?.enter(|| model.into_optimized())?;
+    let knobs = [("TRACT_Q40_INT8", options.int8), ("TRACT_KV_CACHE_F16", options.half_caches)];
+    let knobs = knobs.map(|(knob, on)| (knob, if on { "true" } else { "false" }));
+    let model = KnobScope::for_prepare(knobs)?.enter(|| model.into_optimized())?;
     Ok((model, shares))
 }
 
@@ -275,10 +278,11 @@ fn caches(model: &TypedModel) -> Result<(Vec<DatumType>, usize)> {
     for node in model.nodes() {
         if let Some(op) = node.op_as::<InPlaceKvSdpa>() {
             let keys: &TypedFact = model.outlet_fact(node.inputs[1])?;
-            types.push(keys.datum_type);
+            // What is held in 16 bits has nothing more to give in 32.
+            types.push(if op.cache_dt.size_of() == 2 { op.cache_dt } else { keys.datum_type });
             let width = keys.shape.iter().enumerate().filter(|(axis, _)| *axis != op.axis);
             let width = width.map(|(_, dim)| Ok(dim.to_usize()?)).product::<Result<usize>>()?;
-            bytes += 2 * width * size_of::<f32>();
+            bytes += 2 * width * op.cache_dt.size_of();
         } else if node.op.state(&tract_nnef::internal::EvalContext::out_of_plan())?.is_some() {
             anyhow::bail!("{node} has a state that is not the cache of an attention");
         }
