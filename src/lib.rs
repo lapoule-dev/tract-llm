@@ -29,13 +29,17 @@ mod scheduler;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod session;
+#[cfg(feature = "json")]
+pub mod tools;
 mod writer;
 
 #[cfg(feature = "template")]
-pub use chat::{ChatTemplate, Message};
+pub use chat::{ChatTemplate, Message, Prompting};
 pub use engine::{Answer, Engine, Finish, Limits, Request, Stats};
 #[cfg(feature = "json")]
 pub use grammar::{Grammar, Tag, Tagged};
 pub use model::{Model, Options};
 pub use sampler::Sampling;
 pub use session::Session;
+#[cfg(feature = "json")]
+pub use tools::Tool;

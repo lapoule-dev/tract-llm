@@ -1,26 +1,46 @@
 //! Conversations, written the way a model was taught to read them.
 
+use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use minijinja::syntax::SyntaxConfig;
-use minijinja::value::Serde;
+use minijinja::value::{Kwargs, Serde};
 use minijinja::{Environment, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::Model;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Message {
-    /// `system`, `user` or `assistant`.
+    /// `system`, `user`, `assistant` or `tool`.
     pub role: String,
     pub content: String,
+    /// What the assistant told itself before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    /// What the assistant asked to run.
+    #[cfg(feature = "json")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<crate::tools::Call>,
+    /// The call that a tool answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl Message {
     pub fn new(role: &str, content: impl Into<String>) -> Message {
-        Message { role: role.to_string(), content: content.into() }
+        Message { role: role.to_string(), content: content.into(), ..Default::default() }
     }
+}
+
+/// What a template needs besides the messages.
+#[derive(Clone, Debug, Default)]
+pub struct Prompting {
+    /// Allows or not a model to reason before it answers, if its template knows of it.
+    pub think: Option<bool>,
+    #[cfg(feature = "json")]
+    pub tools: Vec<crate::Tool>,
 }
 
 /// The form of Qwen and of many others.
@@ -34,6 +54,9 @@ const CHATML: &str = "\
 pub struct ChatTemplate {
     environment: Environment<'static>,
     variables: serde_json::Map<String, serde_json::Value>,
+    /// How the model was taught to call tools, if the template tells. It may be set.
+    #[cfg(feature = "json")]
+    pub tools: Option<crate::tools::Format>,
 }
 
 impl ChatTemplate {
@@ -79,26 +102,127 @@ impl ChatTemplate {
         environment.add_function("raise_exception", |message: String| -> Result<Value, _> {
             Err(minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, message))
         });
+        environment.add_filter("tojson", to_json);
         environment.add_template_owned("chat", source.to_string())?;
-        Ok(ChatTemplate { environment, variables: Default::default() })
+        Ok(ChatTemplate {
+            environment,
+            variables: Default::default(),
+            #[cfg(feature = "json")]
+            tools: crate::tools::Format::guess(source),
+        })
     }
 
     /// The prompt for the assistant to speak after `messages`. `think` allows or not a model to
     /// reason before it answers, if its template knows of it.
     pub fn prompt(&self, messages: &[Message], think: Option<bool>) -> Result<String> {
+        self.prompt_with(messages, &Prompting { think, ..Default::default() })
+    }
+
+    /// The same, with tools to call.
+    pub fn prompt_with(&self, messages: &[Message], with: &Prompting) -> Result<String> {
         let mut variables = self.variables.clone();
         variables.insert("messages".into(), serde_json::to_value(messages)?);
         variables.insert("add_generation_prompt".into(), true.into());
-        if let Some(think) = think {
+        // Some look at it without asking whether it is there.
+        variables.insert("tools".into(), serde_json::Value::Null);
+        #[cfg(feature = "json")]
+        if !with.tools.is_empty() {
+            let tools = with.tools.iter().map(|tool| tool.to_json()).collect();
+            variables.insert("tools".into(), serde_json::Value::Array(tools));
+        }
+        if let Some(think) = with.think {
             variables.insert("enable_thinking".into(), think.into());
         }
         Ok(self.environment.get_template("chat")?.render(Value::from(Serde(&variables)))?)
     }
 }
 
+/// The filter that templates were written for: that of `transformers`, which writes JSON as Python
+/// does, and leaves the characters of HTML alone. Models read tools in this very form.
+fn to_json(value: Value, options: Kwargs) -> Result<Value, minijinja::Error> {
+    let indent: Option<usize> = options.get("indent")?;
+    let _: Option<bool> = options.get("ensure_ascii")?;
+    options.assert_all_used()?;
+    let indent = indent.map(|n| " ".repeat(n));
+    let mut json = vec![];
+    let written = match &indent {
+        Some(indent) => {
+            let pretty = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
+            value.serialize(&mut serde_json::Serializer::with_formatter(&mut json, pretty))
+        }
+        None => value.serialize(&mut serde_json::Serializer::with_formatter(&mut json, Spaced)),
+    };
+    let json = written.ok().and_then(|_| String::from_utf8(json).ok());
+    let json = json.ok_or_else(|| {
+        minijinja::Error::new(minijinja::ErrorKind::BadSerialization, "Not a value of JSON")
+    })?;
+    Ok(Value::from_safe_string(json))
+}
+
+/// Spaces after commas and colons.
+struct Spaced;
+
+impl serde_json::ser::Formatter for Spaced {
+    fn begin_array_value<W: ?Sized + Write>(&mut self, to: &mut W, first: bool) -> io::Result<()> {
+        if first { Ok(()) } else { to.write_all(b", ") }
+    }
+
+    fn begin_object_key<W: ?Sized + Write>(&mut self, to: &mut W, first: bool) -> io::Result<()> {
+        if first { Ok(()) } else { to.write_all(b", ") }
+    }
+
+    fn begin_object_value<W: ?Sized + Write>(&mut self, to: &mut W) -> io::Result<()> {
+        to.write_all(b": ")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_as_python_writes_it() {
+        let render = |source: &str| {
+            let template = ChatTemplate::new(source).unwrap();
+            template.prompt(&[Message::new("user", "<é'")], None).unwrap()
+        };
+        let short = "{{ [messages[0], 1.0, none, {}] | tojson(ensure_ascii=False) }}";
+        assert_eq!(render(short), "[{\"role\": \"user\", \"content\": \"<é'\"}, 1.0, null, {}]");
+        assert_eq!(
+            render("{{ {'a': [1, 2]} | tojson(indent=2) }}"),
+            "{\n  \"a\": [\n    1,\n    2\n  ]\n}"
+        );
+        // Some templates ask whether it is `none`, others whether it is defined.
+        assert_eq!(render("{{ tools is none }}{% if tools %}!{% endif %}"), "True");
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn tools_and_their_calls() {
+        use serde_json::json;
+        let source = "{% for tool in tools %}{{ tool | tojson }}\n{% endfor %}\
+                      {% for m in messages %}{{ m.role }}:{% if 'tool_calls' in m %}\
+                      {% for c in m.tool_calls %}{\"name\": \"{{ c.function.name }}\", \"arguments\": \
+                      {{ c.function.arguments | tojson }}}{% endfor %}{% else %}{{ m.content }}\
+                      {% endif %};{% endfor %}<tool_call>";
+        let template = ChatTemplate::new(source).unwrap();
+        assert_eq!(template.tools, Some(crate::tools::Format::Tagged));
+        let call = crate::tools::Call::new("now", "{\"zone\":\"Paris\"}");
+        let messages = [
+            Message::new("user", "Hi"),
+            Message { tool_calls: vec![call], ..Message::new("assistant", "") },
+            Message::new("tool", "12:00"),
+        ];
+        let tools = vec![crate::Tool::new("now", "Tells the time.", json!(null))];
+        let with = Prompting { tools, ..Default::default() };
+        assert_eq!(
+            template.prompt_with(&messages, &with).unwrap(),
+            "{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \
+             \"Tells the time.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n\
+             user:Hi;assistant:{\"name\": \"now\", \"arguments\": {\"zone\": \"Paris\"}};tool:12:00;\
+             <tool_call>"
+        );
+    }
 
     #[test]
     fn chatml() {

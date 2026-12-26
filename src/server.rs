@@ -1,7 +1,8 @@
 //! An HTTP server with the part of the API of OpenAI that a chat needs, and a page to chat.
 
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
@@ -17,7 +18,10 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::{Answer, ChatTemplate, Engine, Finish, Grammar, Message, Request, Sampling};
+use crate::tools::{Call, Choice, Piece, Reader, Reply};
+use crate::{
+    Answer, ChatTemplate, Engine, Finish, Grammar, Message, Prompting, Request, Sampling, Tool,
+};
 
 pub struct Server {
     pub engine: Engine,
@@ -58,13 +62,18 @@ struct ChatRequest {
     chat_template_kwargs: TemplateOptions,
     n: Option<usize>,
     stop: Option<Value>,
-    tools: Option<Value>,
+    tools: Option<Vec<Value>>,
+    tool_choice: Option<Value>,
+    parallel_tool_calls: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct ChatMessage {
     role: String,
-    content: Content,
+    content: Option<Content>,
+    reasoning_content: Option<String>,
+    tool_calls: Option<Vec<Call>>,
+    tool_call_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -110,35 +119,82 @@ fn bad(e: impl std::fmt::Display) -> Refusal {
     Refusal(StatusCode::BAD_REQUEST, e.to_string())
 }
 
-fn asked(server: &Server, body: ChatRequest) -> Result<Request, Refusal> {
+fn choice(asked: Option<Value>) -> Result<Option<Choice>, Refusal> {
+    match asked {
+        None | Some(Value::Null) => Ok(Some(Choice::Auto)),
+        Some(Value::String(choice)) if choice == "none" => Ok(None),
+        Some(Value::String(choice)) if choice == "auto" => Ok(Some(Choice::Auto)),
+        Some(Value::String(choice)) if choice == "required" => Ok(Some(Choice::Required)),
+        Some(choice) => match choice["function"]["name"].as_str() {
+            Some(name) => Ok(Some(Choice::Named(name.into()))),
+            None => Err(bad(format!("Not a choice of tool: {choice}"))),
+        },
+    }
+}
+
+/// The request to the engine, and what reads its answer.
+fn asked(server: &Server, body: ChatRequest) -> Result<(Request, Reader), Refusal> {
     let given = |v: &Option<Value>| v.as_ref().is_some_and(|v| !v.is_null() && *v != json!([]));
-    if given(&body.tools) || given(&body.stop) || body.n.is_some_and(|n| n != 1) {
-        return Err(bad("tools, stop and n are not supported"));
+    if given(&body.stop) || body.n.is_some_and(|n| n != 1) {
+        return Err(bad("stop and n are not supported"));
     }
     let messages: Vec<Message> = body
         .messages
         .into_iter()
-        .map(|m| match m.content {
-            Content::Text(text) => Message::new(&m.role, text),
-            Content::Parts(parts) => {
-                let text = parts.into_iter().map(|Part::Text { text }| text).collect::<String>();
-                Message::new(&m.role, text)
-            }
+        .map(|m| Message {
+            role: m.role,
+            content: match m.content {
+                None => String::new(),
+                Some(Content::Text(text)) => text,
+                Some(Content::Parts(parts)) => {
+                    parts.into_iter().map(|Part::Text { text }| text).collect()
+                }
+            },
+            reasoning_content: m.reasoning_content,
+            tool_calls: m.tool_calls.unwrap_or_default(),
+            tool_call_id: m.tool_call_id,
         })
         .collect();
-    let grammar = match body.response_format {
+    let mut grammar = match body.response_format {
         None | Some(ResponseFormat::Text) => None,
         Some(ResponseFormat::JsonObject) => Some(Grammar::json_object()),
         Some(ResponseFormat::JsonSchema { json_schema }) => {
             Some(Grammar::JsonSchema(json_schema.schema))
         }
     };
-    // The grammar leaves no room for a reasoning.
-    let think =
-        if grammar.is_some() { Some(false) } else { body.chat_template_kwargs.enable_thinking };
+    let mut think = body.chat_template_kwargs.enable_thinking;
+    if grammar.is_some() {
+        // Unless it is asked to, a model that has only a form to fill does not reason first.
+        think.get_or_insert(false);
+    }
+    let tools = body.tools.unwrap_or_default();
+    let mut tools = tools.iter().map(Tool::from_json).collect::<Result<Vec<_>>>().map_err(bad)?;
+    let mut format = None;
+    match choice(body.tool_choice)? {
+        Some(choice) if !tools.is_empty() => {
+            let known = server.template.tools;
+            let known = known.ok_or_else(|| bad("How this model calls tools is not known"))?;
+            if grammar.is_some() {
+                return Err(bad("Either tools or a response_format"));
+            }
+            let many = body.parallel_tool_calls.unwrap_or(true);
+            grammar = Some(known.grammar(&tools, &choice, many).map_err(bad)?);
+            format = Some(known);
+        }
+        Some(Choice::Auto) => (),
+        // The model does not hear of them.
+        None => tools.clear(),
+        Some(_) => return Err(bad("No tools to choose from")),
+    }
+    if let Some(grammar) = &grammar {
+        server.engine.model().check(grammar).map_err(|e| bad(format!("{e:#}")))?;
+    }
+    let with = Prompting { think, tools };
+    let prompt = server.template.prompt_with(&messages, &with).map_err(bad)?;
+    let reader = Reader::new(&prompt, format, &with.tools);
     let default = Sampling::default();
-    Ok(Request {
-        prompt: server.template.prompt(&messages, think).map_err(bad)?,
+    let request = Request {
+        prompt,
         sampling: Sampling {
             temperature: body.temperature.unwrap_or(0.6),
             top_p: body.top_p.unwrap_or(0.95),
@@ -149,16 +205,53 @@ fn asked(server: &Server, body: ChatRequest) -> Result<Request, Refusal> {
         },
         max_tokens: body.max_completion_tokens.or(body.max_tokens).unwrap_or(1024),
         grammar,
+        think: think != Some(false),
+        special: format.is_some(),
         ..Request::new(String::new())
-    })
+    };
+    Ok((request, reader))
 }
 
 fn now() -> std::time::Duration {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
-fn reason(finish: Finish) -> &'static str {
-    if finish == Finish::Length { "length" } else { "stop" }
+fn reason(finish: Finish, calls: bool) -> &'static str {
+    match finish {
+        Finish::Length => "length",
+        _ if calls => "tool_calls",
+        _ => "stop",
+    }
+}
+
+/// A message without what is empty in it.
+fn message(reply: &Reply) -> Value {
+    let mut message = json!({"role": "assistant", "content": reply.text});
+    if !reply.reasoning.is_empty() {
+        message["reasoning_content"] = json!(reply.reasoning);
+    }
+    if !reply.calls.is_empty() {
+        message["tool_calls"] = reply.calls.iter().map(Call::to_json).collect();
+        if reply.text.is_empty() {
+            message["content"] = Value::Null;
+        }
+    }
+    message
+}
+
+fn delta(piece: Piece) -> Value {
+    match piece {
+        Piece::Reasoning(text) => json!({"reasoning_content": text}),
+        Piece::Text(text) => json!({"content": text}),
+        Piece::Call { index, name } => {
+            let mut call = Call::new(name, "").to_json();
+            call["index"] = json!(index);
+            json!({"tool_calls": [call]})
+        }
+        Piece::Arguments { index, json } => {
+            json!({"tool_calls": [{"index": index, "function": {"arguments": json}}]})
+        }
+    }
 }
 
 fn usage(answer: &Answer) -> Value {
@@ -193,19 +286,20 @@ async fn completions(
     Json(body): Json<ChatRequest>,
 ) -> Result<Response, Refusal> {
     let stream = body.stream;
-    let request = asked(&server, body)?;
+    let (request, reader) = asked(&server, body)?;
     let (id, created) = (format!("chatcmpl-{:x}", now().as_nanos()), now().as_secs());
     let model = server.name.clone();
     if !stream {
         let answer = run(server, request, |_| ControlFlow::Continue(()))
             .await
             .map_err(|e| Refusal(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        let reply = Reply::read(reader, &answer.text);
         return Ok(Json(json!({
             "id": id, "object": "chat.completion", "created": created, "model": model,
             "choices": [{
                 "index": 0,
-                "message": {"role": "assistant", "content": answer.text},
-                "finish_reason": reason(answer.finish),
+                "message": message(&reply),
+                "finish_reason": reason(answer.finish, !reply.calls.is_empty()),
             }],
             "usage": usage(&answer),
         }))
@@ -220,17 +314,33 @@ async fn completions(
     let (sender, receiver) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
         let _ = sender.send(chunk(json!({"role": "assistant", "content": ""}), None).to_string());
-        let (texts, delta) = (sender.clone(), chunk.clone());
-        let answer = run(server, request, move |text| {
-            // Nobody listens any more: stop there.
-            match texts.send(delta(json!({"content": text}), None).to_string()) {
-                Ok(()) => ControlFlow::Continue(()),
-                Err(_) => ControlFlow::Break(()),
+        let (pieces, chunk_of) = (sender.clone(), chunk.clone());
+        let called = Arc::new(AtomicBool::new(false));
+        let calls = called.clone();
+        let tell = move |read: Vec<Piece>| {
+            for piece in read {
+                if matches!(piece, Piece::Call { .. }) {
+                    calls.store(true, Ordering::Relaxed);
+                }
+                if pieces.send(chunk_of(delta(piece), None).to_string()).is_err() {
+                    // Nobody listens any more: stop there.
+                    return ControlFlow::Break(());
+                }
             }
+            ControlFlow::Continue(())
+        };
+        let reading = Arc::new(Mutex::new(Some(reader)));
+        let (read, told) = (reading.clone(), tell.clone());
+        let answer = run(server, request, move |text| {
+            let mut reader = read.lock().unwrap_or_else(|e| e.into_inner());
+            told(reader.as_mut().map(|r| r.push(text)).unwrap_or_default())
         });
         let last = match answer.await {
             Ok(answer) => {
-                let mut last = chunk(json!({}), Some(reason(answer.finish)));
+                let left = reading.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let _ = tell(left.map(Reader::finish).unwrap_or_default());
+                let calls = called.load(Ordering::Relaxed);
+                let mut last = chunk(json!({}), Some(reason(answer.finish, calls)));
                 last["usage"] = usage(&answer);
                 last
             }
