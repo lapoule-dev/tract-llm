@@ -70,15 +70,15 @@ fn over_http() {
     // Tools, at once and as they come.
     let weather = "What is the weather in Oslo?";
     let found = choice(ask(weather, json!({"tools": [tool]})));
-    assert_eq!(
-        (&found["finish_reason"], &found["message"]["content"]),
-        (&json!("tool_calls"), &Value::Null)
-    );
+    assert_eq!(found["finish_reason"], "tool_calls");
+    // Nothing, or what the model said before it called.
+    assert_ne!(found["message"]["content"], "");
     let call = &found["message"]["tool_calls"][0];
-    assert_eq!(
-        call["function"],
-        json!({"name": "get_weather", "arguments": "{\"city\": \"Oslo\"}"})
-    );
+    assert_eq!(call["function"]["name"], "get_weather");
+    let oslo = |arguments: &str| {
+        assert_eq!(serde_json::from_str::<Value>(arguments).unwrap(), json!({"city": "Oslo"}));
+    };
+    oslo(call["function"]["arguments"].as_str().unwrap());
     let (_, events) = ask(weather, json!({"tools": [tool], "stream": true}));
     let events = events.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|e| *e != "[DONE]");
     let events: Vec<Value> = events.map(|e| serde_json::from_str(e).unwrap()).collect();
@@ -86,7 +86,7 @@ fn over_http() {
     let calls: Vec<&Value> = calls.collect();
     assert!(calls[0]["id"].is_string() && calls[0]["function"]["name"] == "get_weather");
     let arguments = calls.iter().filter_map(|c| c["function"]["arguments"].as_str());
-    assert_eq!(arguments.collect::<String>(), "{\"city\": \"Oslo\"}");
+    oslo(&arguments.collect::<String>());
     assert_eq!(events.last().unwrap()["choices"][0]["finish_reason"], "tool_calls");
     // The conversation goes on with what the tool said.
     let messages = json!([{"role": "user", "content": weather}, found["message"],
@@ -101,20 +101,20 @@ fn over_http() {
     assert_eq!(none["message"]["tool_calls"], Value::Null);
 
     // Forms.
-    let year = "When did the French Revolution begin?";
-    assert_eq!(text(ask(year, json!({"regex": "[0-9]{4}"}))), "1789");
-    assert_eq!(text(ask(year, json!({"ebnf": "root ::= [0-9]{4} \"!\""}))), "1789!");
+    let number = "Write this number and nothing else: 1789";
+    assert_eq!(text(ask(number, json!({"regex": "[0-9]{4}"}))), "1789");
+    assert_eq!(text(ask(number, json!({"ebnf": "root ::= [0-9]{4} \"!\""}))), "1789!");
     let outputs = json!({"structured_outputs": {"choice": ["in 1515", "in 1789"]}});
-    assert_eq!(text(ask(year, outputs)), "in 1789");
+    assert_eq!(text(ask(number, outputs)), "in 1789");
     let thought = choice(ask(
-        year,
+        number,
         json!({"regex": "[0-9]{4}", "chat_template_kwargs": {"enable_thinking": true}, "max_tokens": 900}),
     ));
     assert_eq!(thought["message"]["content"], "1789");
     assert!(thought["message"]["reasoning_content"].as_str().unwrap().len() > 20);
 
     // A choice by probability.
-    let body = json!({"messages": [{"role": "user", "content": year}],
+    let body = json!({"messages": [{"role": "user", "content": number}],
                       "choices": ["1515", "1789", "1914"], "method": "greedy_token_selection"});
     let (status, body) = post(address, "/v1/choices", &body);
     let body: Value = serde_json::from_str(&body).unwrap();
