@@ -20,7 +20,11 @@ let answer = engine.generate(&request, |text| {
 
 ## What it does
 
-- **4-bit weights multiplied in integers**, with AVX-512 VNNI on x86 and SDOT on ARM.
+- **4-bit weights multiplied in integers**, with AVX-512 VNNI and AMX on x86, SDOT on ARM, and kept
+  on huge pages on Linux.
+- **Speculative decoding with no second model**: what followed the same words before, in the prompt
+  or in the answer, is guessed to follow again, and checked several tokens at once. The answer is
+  the same, token for token. See `Request::guesses`.
 - **Keys and values grown in place**: writing a token does not copy those before.
 - **Prompts that start alike are read once.** A tree of the prompts seen keeps their keys and
   values within a budget of memory, as the RadixAttention of SGLang does.
@@ -34,6 +38,7 @@ let answer = engine.generate(&request, |text| {
 ```sh
 cargo run --release --features server -- chat  model.nnef.tgz tokenizer.json
 cargo run --release --features server -- serve model.nnef.tgz tokenizer.json --listen 0.0.0.0:8080
+cargo run --release --features server -- ask   model.nnef.tgz tokenizer.json "Why is the sky blue?"
 cargo run --release --features server -- bench model.nnef.tgz tokenizer.json
 ```
 
@@ -41,25 +46,52 @@ The server has no password: listen beyond `127.0.0.1` only on a network you trus
 
 ## How fast
 
-Qwen3-1.7B, weights in Q4_0, 4 threads of a shared Xeon at 2.3 GHz (AVX-512, VNNI, AMX), 320 tokens
-read and 32 written, 10 runs of each in turn. Tokens per second, median and (lowest to highest):
+Qwen3-1.7B on 4 threads of a shared Xeon at 2.3 GHz (AVX-512, VNNI, AMX), one request, tokens per
+second. Median and (lowest to highest) of 10 runs of 512 tokens read and 64 written, in turn:
 
-| | read | write |
+| weights in Q4_0 | read | write, one by one |
 |---|---|---|
-| llama.cpp | 298 (245 to 303) | 33.5 (32.2 to 36.1) |
-| tract-llm | 345 (291 to 349) | 30.8 (29.9 to 31.8) |
+| llama.cpp, as it comes | 183 (168 to 268) | 19.3 (17.7 to 31.2) |
+| llama.cpp, given huge pages (`-lm none`, `glibc.malloc.hugetlb=1`) | 184 (182 to 288) | 22.8 (21.8 to 23.0) |
+| tract-llm | 269 (245 to 375) | 25.1 (23.1 to 30.3) |
 
-Ahead by 16 % to read a prompt, behind by 8 % to write. `tract-llm bench --profile` tells where the
-time goes. A model made to compute in 16 bits is computed in 32, see `Options::f32`.
+The machine is shared, and slow or fast by the hour. llama.cpp has read 298 tokens per second and
+written 33.5 on another day, and in one round of the day of this table it wrote faster than
+tract-llm. Only compare numbers of the same table.
 
-The machine is shared, and its speed changes from a minute to the next. Nothing was measured on ARM
-yet: its kernels are tested under emulation only.
+SGLang and vLLM, the same day but not in turn, best of 2 or 3 runs, one for 8 requests:
+
+| | read | write | write, 8 requests at once |
+|---|---|---|---|
+| SGLang, weights in 8 bits | 601 | 9.2 | 62 |
+| SGLang, weights in 16 bits | 708 | 5.5 | 34 |
+| vLLM, weights in 8 bits | 608 | 18.5 | 47 |
+| vLLM, weights in 4 bits (AWQ) | 449 | 13.6 | 60 |
+| vLLM, weights in 16 bits | 964 | 6.9 | 74 |
+| tract-llm, weights in Q4_0 | 248 to 376 | 22.7 to 29.5 | one at a time |
+
+**Both read a prompt about twice as fast or more, and serve several requests much faster**: tract-llm
+answers them one after the other. vLLM ran without its warm-up (`enable_jit_warmup=False`), which
+takes more memory than the 16 GB of this machine.
+
+Guessing, on answers of 76 to 220 tokens, twice each:
+
+| | one by one | with guesses |
+|---|---|---|
+| rewriting a class of Python with types | 29.4 and 31.9 | 48.6 and 49.8 |
+| six persons of a text as JSON | 29.8 and 32.8 | 28.1 and 32.3 |
+| why the sky is blue | 31.4 and 32.5 | 32.6 and 31.3 |
+
+It helps where the answer takes up the prompt, and costs next to nothing elsewhere.
+
+`tract-llm bench --profile` tells where the time goes. A model made to compute in 16 bits is computed
+in 32, see `Options::f32`. Nothing was measured on ARM yet: its kernels are tested under emulation only.
 
 ## What it does not do yet
 
 - Models are read in the NNEF of tract only, not in GGUF.
 - Requests are answered one at a time: no continuous batching.
-- No speculative decoding, no tools, no LoRA.
+- No draft model for the speculative decoding, no tools, no LoRA.
 - No GPU: the CUDA and Metal of tract are not used.
 
 ## Tests
