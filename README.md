@@ -29,7 +29,7 @@ let answer = engine.generate(&request, |text| {
   leaves when it is over: `Engine::generate` may be called from any number of threads. The model
   reads its weights once for all of them. Long prompts are read by parts, for the answers being
   written never to stop for long. Each request gets the text it would get alone. See `Limits`.
-- **Keys and values grown in place**: writing a token does not copy those before.
+- **Keys and values grown in place**, in 16 bits: writing a token does not copy those before.
 - **Prompts that start alike are read once.** A tree of the prompts seen keeps their keys and
   values within a budget of memory, as the RadixAttention of SGLang does. Requests that come
   together and start alike wait for the first of them to read what they share.
@@ -80,6 +80,10 @@ spread between the others, which ran once:
 **vLLM and SGLang read a prompt two to three times as fast, and vLLM writes 8 answers faster**;
 tract-llm writes one answer faster than any. vLLM ran without its warm-up
 (`enable_jit_warmup=False`), which takes more memory than the 16 GB of this machine.
+
+Since then, keys and values are held in 16 bits (`Options::half_caches`). In turn with the version of
+the table, 3 runs each: 8 requests are written at 71.5 tokens per second (65.1 to 72.5) rather than
+56.6 (51.4 to 64.8), one at 26.2 rather than 25.6, and llama.cpp wrote 8 at 45.4.
 
 Through the server, on short questions with answers of 100 tokens, all sent at once:
 

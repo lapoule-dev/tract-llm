@@ -161,7 +161,7 @@ impl Batch {
         self.caches(slot)
             .zip(&model.cache_types)
             .map(|(cache, dt)| {
-                // The caches are in f32: what the model computed in f16 takes half of it.
+                // What the model computed in f16 takes half of it, whatever the caches are in.
                 let [k, v] = cache.range(range.clone())?;
                 Ok([k.cast_to_dt(*dt)?.into_owned(), v.cast_to_dt(*dt)?.into_owned()])
             })
