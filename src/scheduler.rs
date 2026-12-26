@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 
 use crate::batch::{Batch, Scores, Turn};
+use crate::choices::logprob;
 use crate::prefix::PrefixCache;
 use crate::session::common;
 use crate::writer::{Next, Writer};
@@ -23,6 +24,8 @@ use crate::{Answer, Finish, Limits, Model, Request, Stats};
 pub(crate) struct Job {
     pub request: Request,
     pub prompt: Vec<u32>,
+    /// Write nothing: tell how likely the tokens of the prompt are, from this one on.
+    pub score_from: Option<usize>,
     #[cfg(feature = "json")]
     pub guide: Option<crate::grammar::Guide>,
     pub start: Instant,
@@ -32,6 +35,12 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    /// The start of the prompt that need not go through the model if it is known. What comes after
+    /// it is told by the output of a token, which has to run whatever happens.
+    fn may_be_known(&self) -> &[u32] {
+        &self.prompt[..self.score_from.unwrap_or(self.prompt.len()) - 1]
+    }
+
     fn is_cancelled(&self) -> bool {
         self.cancelled.upgrade().is_none_or(|told| told.load(Ordering::Relaxed))
     }
@@ -40,6 +49,8 @@ impl Job {
 pub(crate) enum Event {
     /// Some text, and how many tokens the answer has with it.
     Text(String, usize),
+    /// The logarithms of the probabilities that were asked for: there is no more to come.
+    Scored(Vec<f32>),
     End(Result<Answer>),
 }
 
@@ -53,6 +64,7 @@ struct Live<'m> {
     reused: usize,
     /// When the first scores came.
     read: Option<Instant>,
+    logprobs: Vec<f32>,
 }
 
 #[derive(Default)]
@@ -121,8 +133,7 @@ impl<'m> Scheduler<'m> {
             if free.is_empty() || taken > 0 && taken + prompt.len() > self.room {
                 return;
             }
-            // The last token is run whatever happens: what comes next is told by its output.
-            let start = &prompt[..prompt.len() - 1];
+            let start = self.waiting[ix].may_be_known();
             let same = |slot: usize| common(self.batch.held(slot), start);
             let known = (0..self.slots.len()).map(same).max().unwrap_or(0);
             let known = known.max(self.prefixes.known(start));
@@ -135,7 +146,7 @@ impl<'m> Scheduler<'m> {
             let by_use = |slot: &usize| (same(*slot), std::cmp::Reverse(self.slots[*slot].used));
             let slot = free.into_iter().max_by_key(by_use).expect("Not empty");
             let job = self.waiting.remove(ix).expect("Within the queue");
-            if let Err(e) = self.enter(slot, &job.prompt) {
+            if let Err(e) = self.enter(slot, job.may_be_known()) {
                 self.batch.clear(slot);
                 let _ = job.events.send(Event::End(Err(e)));
                 continue;
@@ -152,14 +163,13 @@ impl<'m> Scheduler<'m> {
                 job.guide.take(),
             );
             let next = job.prompt[reused..].to_vec();
-            let live = Live { job, writer, next, guessed: 0, reused, read: None };
+            let live = Live { job, writer, next, guessed: 0, reused, read: None, logprobs: vec![] };
             self.slots[slot].live = Some(live);
         }
     }
 
-    /// Leaves in a slot the longest known start of the prompt.
+    /// Leaves in a slot what is known of the start of a prompt.
     fn enter(&mut self, slot: usize, prompt: &[u32]) -> Result<()> {
-        let prompt = &prompt[..prompt.len() - 1];
         self.clock += 1;
         self.slots[slot].used = self.clock;
         self.batch.truncate(slot, common(self.batch.held(slot), prompt));
@@ -230,7 +240,14 @@ impl<'m> Scheduler<'m> {
         let turns = order.iter().map(|slot| {
             let live = self.slots[*slot].live.as_ref().expect("Live");
             let ends = takes[*slot] == live.next.len();
-            let scored = if ends { live.guessed + 1 } else { 0 };
+            let scored = match live.job.score_from {
+                Some(from) => {
+                    let known = self.batch.held(*slot).len();
+                    (known + takes[*slot]).saturating_sub(known.max(from - 1))
+                }
+                None if ends => live.guessed + 1,
+                None => 0,
+            };
             Turn { slot: *slot, tokens: &live.next[..takes[*slot]], scored }
         });
         match self.batch.run(&turns.collect::<Vec<_>>()) {
@@ -251,6 +268,18 @@ impl<'m> Scheduler<'m> {
         let Some(live) = &mut self.slots[slot].live else { return };
         live.next.drain(..ran);
         if scores.is_empty() {
+            return;
+        }
+        if live.job.score_from.is_some() {
+            // The first scores are those of what follows the token at `first`.
+            let first = self.batch.held(slot).len() - scores.len();
+            let after = live.job.prompt[first + 1..].iter();
+            live.logprobs.extend(after.zip(&scores).map(|(token, s)| logprob(s, *token)));
+            if live.next.is_empty() {
+                let logprobs = std::mem::take(&mut live.logprobs);
+                let _ = live.job.events.send(Event::Scored(logprobs));
+                self.leave(slot, Ok(Finish::Stop));
+            }
             return;
         }
         live.read.get_or_insert_with(Instant::now);

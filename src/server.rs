@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::choices::Method;
 use crate::tools::{Call, Choice, Piece, Reader, Reply};
 use crate::{
     Answer, ChatTemplate, Engine, Finish, Grammar, Message, Prompting, Request, Sampling, Tool,
@@ -40,6 +41,7 @@ impl Server {
             .route("/", get(|| async { Html(include_str!("chat.html")) }))
             .route("/v1/models", get(models))
             .route("/v1/chat/completions", post(completions))
+            .route("/v1/choices", post(choose))
             .with_state(Arc::new(self))
     }
 }
@@ -144,6 +146,24 @@ struct ChatMessage {
     tool_call_id: Option<String>,
 }
 
+impl From<ChatMessage> for Message {
+    fn from(message: ChatMessage) -> Message {
+        Message {
+            role: message.role,
+            content: match message.content {
+                None => String::new(),
+                Some(Content::Text(text)) => text,
+                Some(Content::Parts(parts)) => {
+                    parts.into_iter().map(|Part::Text { text }| text).collect()
+                }
+            },
+            reasoning_content: message.reasoning_content,
+            tool_calls: message.tool_calls.unwrap_or_default(),
+            tool_call_id: message.tool_call_id,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Content {
@@ -211,23 +231,7 @@ fn asked(server: &Server, mut body: ChatRequest) -> Result<(Request, Reader), Re
         return Err(bad("stop and n are not supported"));
     }
     let mut grammar = form(&mut body)?;
-    let messages: Vec<Message> = body
-        .messages
-        .into_iter()
-        .map(|m| Message {
-            role: m.role,
-            content: match m.content {
-                None => String::new(),
-                Some(Content::Text(text)) => text,
-                Some(Content::Parts(parts)) => {
-                    parts.into_iter().map(|Part::Text { text }| text).collect()
-                }
-            },
-            reasoning_content: m.reasoning_content,
-            tool_calls: m.tool_calls.unwrap_or_default(),
-            tool_call_id: m.tool_call_id,
-        })
-        .collect();
+    let messages: Vec<Message> = body.messages.into_iter().map(Message::from).collect();
     let mut think = body.chat_template_kwargs.enable_thinking;
     if grammar.is_some() {
         // Unless it is asked to, a model that has only a form to fill does not reason first.
@@ -345,6 +349,37 @@ async fn run(
 
 async fn models(State(server): State<Arc<Server>>) -> Json<Value> {
     Json(json!({"object": "list", "data": [{"id": server.name, "object": "model"}]}))
+}
+
+#[derive(Deserialize)]
+struct ChoiceRequest {
+    messages: Vec<ChatMessage>,
+    choices: Vec<String>,
+    #[serde(default)]
+    method: Method,
+    #[serde(default)]
+    chat_template_kwargs: TemplateOptions,
+}
+
+/// The most likely of some answers, which the API of OpenAI has nothing for.
+async fn choose(
+    State(server): State<Arc<Server>>,
+    Json(body): Json<ChoiceRequest>,
+) -> Result<Json<Value>, Refusal> {
+    let messages: Vec<Message> = body.messages.into_iter().map(Message::from).collect();
+    let think = Some(body.chat_template_kwargs.enable_thinking.unwrap_or(false));
+    let prompt = server.template.prompt(&messages, think).map_err(bad)?;
+    let decision = tokio::task::spawn_blocking(move || {
+        let texts: Vec<&str> = body.choices.iter().map(|text| &**text).collect();
+        let decision = server.engine.choose(&prompt, &texts, body.method)?;
+        Ok::<_, anyhow::Error>(json!({
+            "choice": texts[decision.index],
+            "index": decision.index,
+            "scores": decision.scores,
+            "logprobs": decision.logprobs,
+        }))
+    });
+    Ok(Json(decision.await.map_err(bad)?.map_err(|e| bad(format!("{e:#}")))?))
 }
 
 async fn completions(
