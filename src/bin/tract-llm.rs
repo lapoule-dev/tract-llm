@@ -1,12 +1,16 @@
 use std::io::{BufRead, Write, stdin, stdout};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use tract_llm::server::Server;
-use tract_llm::{ChatTemplate, Engine, Limits, Message, Model, Options, Request, Sampling};
+use tract_llm::agent::Event;
+use tract_llm::mcp::Server;
+use tract_llm::tools::Piece;
+use tract_llm::{
+    Agent, ChatTemplate, Engine, Limits, Message, Model, Options, Request, Sampling, Toolbox,
+};
 
 /// Large language models on tract.
 #[derive(Parser)]
@@ -24,6 +28,13 @@ enum Action {
         /// Let the model reason before it answers.
         #[arg(long)]
         think: bool,
+        /// A program that gives tools through the Model Context Protocol, with its arguments,
+        /// separated by spaces. May be given several times.
+        #[arg(long)]
+        mcp: Vec<String>,
+        /// Run the tools without asking.
+        #[arg(long)]
+        yes: bool,
     },
     /// Answer once, and tell how fast.
     Ask {
@@ -121,9 +132,19 @@ impl Files {
     }
 }
 
-fn chat(files: &Files, think: bool) -> Result<()> {
+fn chat(files: &Files, think: bool, mcp: &[String], yes: bool) -> Result<()> {
+    let mut toolbox = Toolbox::default();
+    for command in mcp {
+        let words: Vec<&str> = command.split_whitespace().collect();
+        let (program, arguments) = words.split_first().context("An empty command")?;
+        let server = Server::start(program, arguments, Duration::from_secs(60))?;
+        let names: Vec<&str> = server.tools.iter().map(|tool| &*tool.name).collect();
+        eprintln!("[{program}: {}]", names.join(", "));
+        toolbox.add_server(server)?;
+    }
     let engine = files.engine()?;
     let template = files.template(engine.model())?;
+    let agent = Agent { think: Some(think), ..Agent::new(&engine, &template, &toolbox) };
     let mut messages = vec![];
     loop {
         print!("\n> ");
@@ -137,29 +158,40 @@ fn chat(files: &Files, think: bool) -> Result<()> {
             "/reset" => messages.clear(),
             text => {
                 messages.push(Message::new("user", text));
-                let request = Request::new(template.prompt(&messages, Some(think))?);
-                let answer = engine.generate(&request, |text| {
-                    print!("{text}");
-                    match stdout().flush() {
-                        Ok(()) => ControlFlow::Continue(()),
-                        Err(_) => ControlFlow::Break(()),
-                    }
-                })?;
+                agent.answer(&mut messages, |event| tell(event, yes))?;
                 println!();
-                let stats = &answer.stats;
-                let read = stats.prompt - stats.reused;
-                eprintln!(
-                    "[{read} tokens read of {} in {:.2} s, {:.0}/s; {} written, {:.1}/s]",
-                    stats.prompt,
-                    stats.reading.as_secs_f64(),
-                    read as f64 / stats.reading.as_secs_f64(),
-                    answer.tokens.len(),
-                    answer.tokens.len() as f64 / stats.writing.as_secs_f64(),
-                );
-                messages.push(Message::new("assistant", answer.text));
             }
         }
     }
+}
+
+/// Shows what happens, and asks before a tool runs.
+fn tell(event: Event, yes: bool) -> ControlFlow<()> {
+    let shown = match event {
+        Event::Piece(Piece::Reasoning(text) | Piece::Text(text)) => {
+            print!("{text}");
+            stdout().flush()
+        }
+        Event::Piece(_) => Ok(()),
+        Event::Call(call) => {
+            print!("\n[{} {}]", call.name, call.arguments);
+            if yes {
+                println!();
+                return ControlFlow::Continue(());
+            }
+            print!(" run it? [y/N] ");
+            let mut line = String::new();
+            let read = stdout().flush().and_then(|_| stdin().lock().read_line(&mut line));
+            let agreed = read.is_ok() && matches!(line.trim(), "y" | "Y" | "yes");
+            return if agreed { ControlFlow::Continue(()) } else { ControlFlow::Break(()) };
+        }
+        Event::Result(_, result) => {
+            let start: String = result.chars().take(300).collect();
+            println!("[{start}{}]", if start.len() < result.len() { "..." } else { "" });
+            Ok(())
+        }
+    };
+    if shown.is_ok() { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
 }
 
 fn ask(files: &Files, prompt: &str, max_tokens: usize, guesses: usize) -> Result<()> {
@@ -260,7 +292,7 @@ fn serve(files: &Files, listen: &str) -> Result<()> {
     let template = files.template(engine.model())?;
     let name = files.model.file_name().unwrap_or_default().to_string_lossy();
     let name = name.split(".nnef").next().unwrap_or_default().trim_end_matches(".gguf").to_string();
-    let router = Server::new(engine, template, name).router();
+    let router = tract_llm::server::Server::new(engine, template, name).router();
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(listen).await?;
         eprintln!("[http://{}]", listener.local_addr()?);
@@ -270,7 +302,7 @@ fn serve(files: &Files, listen: &str) -> Result<()> {
 
 fn main() -> Result<()> {
     match Command::parse().action {
-        Action::Chat { files, think } => chat(&files, think),
+        Action::Chat { files, think, mcp, yes } => chat(&files, think, &mcp, yes),
         Action::Ask { files, prompt, max_tokens, guesses } => {
             ask(&files, &prompt, max_tokens, guesses)
         }
