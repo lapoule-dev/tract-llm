@@ -55,6 +55,11 @@ impl Session {
         self.batch.truncate(0, len);
     }
 
+    /// Forgets the tokens of all the sequences.
+    pub fn clear(&mut self) {
+        (0..self.batch.slots()).for_each(|slot| self.batch.clear(slot));
+    }
+
     /// Runs `tokens` through the model, after those it has seen. Returns the scores of the token
     /// that comes next.
     pub fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {

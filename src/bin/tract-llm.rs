@@ -215,9 +215,17 @@ fn profile(files: &Files, read: usize, write: usize, requests: usize) -> Result<
     let prompts: Vec<Vec<u32>> = (0..requests as u32)
         .map(|r| (0..read as u32).map(|i| 1000 + r + 7 * i).collect())
         .collect();
-    // The first time, memory is asked for.
-    session.profile(&prompts)?;
-    let reading = session.profile(&prompts)?;
+    // Each time from the start, and the best time of each operator.
+    let mut reading = session.profile(&prompts)?;
+    for _ in 0..4 {
+        session.clear();
+        for (op, time, _) in session.profile(&prompts)? {
+            if let Some(best) = reading.iter_mut().find(|r| r.0 == op) {
+                best.1 = best.1.min(time);
+            }
+        }
+    }
+    reading.sort_by_key(|r| std::cmp::Reverse(r.1));
     let mut writing: Vec<(String, std::time::Duration, usize)> = vec![];
     for token in 0..write as u32 {
         for (op, time, n) in session.profile(&vec![vec![1000 + token]; requests])? {
