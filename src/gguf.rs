@@ -2,6 +2,7 @@
 //! that tell which network to build.
 
 mod network;
+mod small;
 mod tokenizer;
 
 use std::collections::HashMap;
