@@ -21,8 +21,9 @@ let answer = engine.generate(&request, |text| {
 ## What it does
 
 - **Models in GGUF**, the format of llama.cpp: the families of Llama (Mistral among them), Qwen 2 and
-  Qwen 3, in Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16 or F32. The file is all there is to have:
-  the tokenizer and the chat template are in it. Models in the NNEF of tract load too, with
+  Qwen 3, in Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16 or F32, their positions stretched by YaRN
+  or not. The file is all there is to have, or the first of its parts if it has several: the
+  tokenizer and the chat template are in it. Models in the NNEF of tract load too, with
   `Model::load`.
 - **4-bit weights multiplied in integers**, with AVX-512 VNNI and AMX on x86, SDOT on ARM, and kept
   on huge pages on Linux.
@@ -127,8 +128,8 @@ in 32, see `Options::f32`. Nothing was measured on ARM yet: its kernels are test
 
 ## What it does not do yet
 
-- Of GGUF: other families (Gemma, Phi, mixtures of experts...), positions stretched by YaRN, Q2_K,
-  Q3_K and the IQ formats, files in several parts. Such a file is refused, and told why.
+- Of GGUF: other families (Gemma, Phi, mixtures of experts...), Q2_K, Q3_K and the IQ formats. Such a
+  file is refused, and told why.
 - Weights of GGUF multiply in integers with AVX-512 VNNI or AMX only, but for Q4_0. Elsewhere they
   are read as floats, which is slower.
 - Models whose attention looks back a fixed number of tokens only are answered one request at a time.

@@ -30,6 +30,14 @@ struct Family {
     pairs: bool,
 }
 
+/// How queries and keys tell their positions.
+pub(super) struct Turning {
+    /// Of each pair of numbers, from a position to the next.
+    pub(super) frequencies: Vec<f32>,
+    /// What they are multiplied by on the way.
+    pub(super) size: f32,
+}
+
 /// Numbers of the network.
 struct Shape {
     layers: usize,
@@ -74,25 +82,51 @@ impl<R: Read + Seek> Gguf<R> {
         for key in ["expert_count", "attention.sliding_window"] {
             ensure!(number(key)?.unwrap_or(0) == 0, "{name}.{key} is not known how to build");
         }
-        let frequencies = self.frequencies(&name, shape.head)?;
+        let turning = self.turning(&name, shape.head)?;
 
         let mut builder = Builder { model: TypedModel::default(), file: self, shape };
-        builder.build(&family, frequencies)
+        builder.build(&family, turning)
     }
 
     /// How much each pair of numbers turns from a position to the next.
-    fn frequencies(&mut self, name: &str, head: usize) -> Result<Vec<f32>> {
+    pub(super) fn turning(&mut self, name: &str, head: usize) -> Result<Turning> {
         let turned = self.integer(&format!("{name}.rope.dimension_count"));
         ensure!(turned.is_none_or(|n| n == head as i64), "Only {turned:?} of {head} numbers turn");
         let base = self.float(&format!("{name}.rope.freq_base")).unwrap_or(10000.);
-        let scaling = match self.string(&format!("{name}.rope.scaling.type")) {
-            Err(_) | Ok("none") => 1.,
-            Ok("linear") => self.float(&format!("{name}.rope.scaling.factor")).unwrap_or(1.),
-            Ok(other) => bail!("Positions are stretched in a way that is not known: {other}"),
+        let of = |key: &str| self.float(&format!("{name}.rope.scaling.{key}"));
+        let kind = self.string(&format!("{name}.rope.scaling.type")).unwrap_or("linear");
+        let factor = if kind == "none" { 1. } else { of("factor").unwrap_or(1.) };
+        ensure!(factor > 0. && base > 1., "Positions stretched {factor} times, from {base}");
+        let mut size = of("attn_factor").unwrap_or(1.);
+        // How much of its own speed each pair keeps, the rest being slowed down by the factor.
+        let mut kept: Box<dyn Fn(usize) -> f64> = Box::new(|_| 0.);
+        match kind {
+            "none" | "linear" => (),
+            "yarn" => {
+                let context = of("original_context_length");
+                let context = context.or_else(|| self.float(&format!("{name}.context_length")));
+                let context =
+                    context.context("YaRN does not say from which length it stretches")?;
+                // The pair that makes this many turns over the length the model was made for.
+                let pair = |turns: f64| {
+                    head as f64 * (context / (turns * std::f64::consts::TAU)).ln()
+                        / (2. * base.ln())
+                };
+                let first = pair(of("yarn_beta_fast").unwrap_or(32.)).floor().max(0.);
+                let last = pair(of("yarn_beta_slow").unwrap_or(1.)).ceil().min(head as f64 - 1.);
+                let span = (last - first).max(0.001);
+                kept = Box::new(move |i| 1. - ((i as f64 - first) / span).clamp(0., 1.));
+                // Attention is made sharper, by the lengths of queries and keys.
+                let sharper = |by: f64| if factor <= 1. { 1. } else { 0.1 * by * factor.ln() + 1. };
+                size *= sharper(1.) / sharper(of("yarn_log_multiplier").unwrap_or(0.));
+            }
+            other => bail!("Positions are stretched in a way that is not known: {other}"),
+        }
+        let frequency = |i: usize| {
+            let own = base.powf(-2. * i as f64 / head as f64);
+            (own * kept(i) + own / factor * (1. - kept(i))) as f32
         };
-        let mut frequencies: Vec<f32> = (0..head / 2)
-            .map(|i| (base.powf(-2. * i as f64 / head as f64) / scaling) as f32)
-            .collect();
+        let mut frequencies: Vec<f32> = (0..head / 2).map(frequency).collect();
         // Llama 3.1 and later: each by a factor of its own.
         if self.tensors.contains_key("rope_freqs.weight") {
             let factors = self.floats("rope_freqs.weight", &[head / 2])?;
@@ -100,7 +134,7 @@ impl<R: Read + Seek> Gguf<R> {
                 *frequency /= factor;
             }
         }
-        Ok(frequencies)
+        Ok(Turning { frequencies, size: size as f32 })
     }
 
     fn info(&self, name: &str) -> Result<Info> {
@@ -109,9 +143,10 @@ impl<R: Read + Seek> Gguf<R> {
 
     /// Reads the bytes of a tensor into `to`, which is as long as they should be.
     fn bytes(&mut self, info: &Info, to: &mut [u8]) -> Result<()> {
-        let start = self.data.checked_add(info.offset).context("Wrong offset")?;
-        self.from.seek(SeekFrom::Start(start))?;
-        self.from.read_exact(to).context("The file is cut short")
+        let part = &mut self.parts[info.part];
+        let start = part.data.checked_add(info.offset).context("Wrong offset")?;
+        part.from.seek(SeekFrom::Start(start))?;
+        part.from.read_exact(to).context("The file is cut short")
     }
 
     /// A tensor of floats, whatever their precision.
@@ -125,7 +160,7 @@ impl<R: Read + Seek> Gguf<R> {
             kind => bail!("{name} is of kind {kind} rather than floats"),
         };
         let bytes = len.checked_mul(size).context("Too large")?;
-        ensure!(bytes as u64 <= self.end, "The file is cut short");
+        ensure!(bytes as u64 <= self.parts[info.part].end, "The file is cut short");
         let mut buffer = vec![0; bytes];
         self.bytes(&info, &mut buffer)?;
         let halves = buffer.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b));
@@ -161,7 +196,7 @@ impl<R: Read + Seek> Gguf<R> {
             ),
         };
         let bytes = block_bytes(&*format, m, k)?;
-        ensure!(bytes as u64 <= self.end, "The file is cut short");
+        ensure!(bytes as u64 <= self.parts[info.part].end, "The file is cut short");
         let mut blob = vec![0; bytes];
         self.bytes(&info, &mut blob)?;
         if let Some(heads) = pairs {
@@ -215,7 +250,7 @@ impl<R: Read + Seek> Builder<'_, R> {
         Ok(self.model.wire_node(name.into(), op, inputs)?[0])
     }
 
-    fn build(&mut self, family: &Family, frequencies: Vec<f32>) -> Result<TypedModel> {
+    fn build(&mut self, family: &Family, turning: Turning) -> Result<TypedModel> {
         let [new, past] = ["S", "P"].map(|name| self.model.symbols.sym(name));
         for known in ["S >= 1", "P >= 0"] {
             self.model.symbols.add_assertion(known)?;
@@ -231,7 +266,7 @@ impl<R: Read + Seek> Builder<'_, R> {
         let gather = Gather { axis: 0, output_type: Some(f32::datum_type()) };
         let mut hidden = self.wire("embedded", gather, &[table, tokens])?;
 
-        let turns = self.turns(&frequencies, &new, &past)?;
+        let turns = self.turns(&turning, &new, &past)?;
         for layer in 0..self.shape.layers {
             let name = format!("blk.{layer}");
             let normed = self.norm(&format!("{name}.attn_norm"), hidden, 2)?;
@@ -255,17 +290,26 @@ impl<R: Read + Seek> Builder<'_, R> {
     }
 
     /// The cosines and sines of the positions, `[1, 1, S, head]`.
-    fn turns(&mut self, frequencies: &[f32], new: &TDim, past: &TDim) -> Result<[OutletId; 2]> {
+    fn turns(&mut self, turning: &Turning, new: &TDim, past: &TDim) -> Result<[OutletId; 2]> {
         let from = self.model.add_const("positions.start", tensor0(past.clone()))?;
         let to = self.model.add_const("positions.end", tensor0(new.clone() + past))?;
         let step = self.model.add_const("positions.step", tensor0(1.to_dim()))?;
         let positions = self.wire("positions.range", Range::new(new.clone()), &[from, to, step])?;
         let positions = self.wire("positions.f32", cast(f32::datum_type()), &[positions])?;
-        let frequencies = self.model.add_const("frequencies", tensor1(frequencies))?;
+        let frequencies = self.model.add_const("frequencies", tensor1(&turning.frequencies))?;
         let angles = EinSum::new("f,s->absf".parse()?, f32::datum_type());
         let angles = self.wire("angles", angles, &[frequencies, positions])?;
         let angles = self.wire("angles.twice", TypedConcat::new(3), &[angles, angles])?;
-        Ok([self.wire("cos", cos(), &[angles])?, self.wire("sin", sin(), &[angles])?])
+        let turns = [self.wire("cos", cos(), &[angles])?, self.wire("sin", sin(), &[angles])?];
+        if turning.size == 1. {
+            return Ok(turns);
+        }
+        let size = self.model.add_const("turns.size", tensor4(&[[[[turning.size]]]]))?;
+        let [cos, sin] = turns;
+        Ok([
+            self.wire("cos.sized", mul(), &[cos, size])?,
+            self.wire("sin.sized", mul(), &[sin, size])?,
+        ])
     }
 
     /// The product by weights, `m` numbers from `k`, and what is added to it if the file has it.
