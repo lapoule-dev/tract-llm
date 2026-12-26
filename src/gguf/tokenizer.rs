@@ -43,6 +43,15 @@ const LLAMA_3: &str = words!(r"\p{L}", r"\p{L}\p{N}", r"\p{N}{1,3}");
 const QWEN_2: &str = words!(r"\p{L}", r"\p{L}\p{N}", r"\p{N}");
 const QWEN_35: &str = words!(r"[\p{L}\p{M}]", r"\p{L}\p{M}\p{N}", r"\p{N}");
 
+/// A word changes where capitals follow small letters.
+const GPT_4O: &str = concat!(
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+",
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|",
+    r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+);
+
 /// The expressions that cut a text before pairs are merged, by the name that GGUF gives them.
 /// Whether every whole token is taken at once, and whether the text is first put in the NFC form.
 fn words(name: &str) -> Result<(&'static [&'static str], bool, bool)> {
@@ -50,6 +59,7 @@ fn words(name: &str) -> Result<(&'static [&'static str], bool, bool)> {
         "llama-bpe" | "llama3" | "llama-v3" | "falcon3" | "lfm2" => (&[LLAMA_3], true, false),
         "dbrx" | "smaug-bpe" => (&[LLAMA_3], false, false),
         "qwen2" | "deepseek-r1-qwen" | "megrez" => (&[QWEN_2], false, true),
+        "gpt-4o" => (&[GPT_4O], false, false),
         "qwen35" => (&[QWEN_35], false, true),
         "smollm" | "starcoder" | "refact" | "command-r" | "codeshell" | "exaone" => {
             (&[r"\p{N}"], false, false)
@@ -119,13 +129,18 @@ impl<R: Read + Seek> Gguf<R> {
 
     /// Pairs of bytes merged in a given order, as GPT-2 did first.
     fn byte_level(&self, vocabulary: Vocab) -> Result<Tokenizer> {
-        let merges = self.strings("tokenizer.ggml.merges")?.iter().map(|pair| {
+        let mut merges = vec![];
+        for pair in self.strings("tokenizer.ggml.merges")? {
             let (left, right) = pair.split_once(' ').context("A pair with no space")?;
-            Ok((left.to_string(), right.to_string()))
-        });
+            // Some files have pairs that make no token of theirs.
+            let made = format!("{left}{right}");
+            if [left, right, &made].iter().all(|token| vocabulary.contains_key(*token)) {
+                merges.push((left.to_string(), right.to_string()));
+            }
+        }
         let (splits, whole, nfc) = words(self.string("tokenizer.ggml.pre").unwrap_or("default"))?;
         let model = BPE::builder()
-            .vocab_and_merges(vocabulary, merges.collect::<Result<Vec<_>>>()?)
+            .vocab_and_merges(vocabulary, merges)
             .ignore_merges(whole)
             .build()
             .map_err(|e| anyhow!(e))?;

@@ -20,8 +20,9 @@ let answer = engine.generate(&request, |text| {
 
 ## What it does
 
-- **Models in GGUF**, the format of llama.cpp: the families of Llama (Mistral among them), Qwen 2 and
-  Qwen 3, in Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16 or F32, their positions stretched by YaRN
+- **Models in GGUF**, the format of llama.cpp: the families of Llama (Mistral among them), Qwen 2,
+  Qwen 3, Gemma 1 and 3, Phi 3 and 4, Granite, and the mixtures of experts of Mixtral, Qwen 3 and
+  Granite, in Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16 or F32, their positions stretched by YaRN
   or not. The file is all there is to have, or the first of its parts if it has several: the
   tokenizer and the chat template are in it. Models in the NNEF of tract load too, with
   `Model::load`.
@@ -128,11 +129,12 @@ in 32, see `Options::f32`. Nothing was measured on ARM yet: its kernels are test
 
 ## What it does not do yet
 
-- Of GGUF: other families (Gemma, Phi, mixtures of experts...), Q2_K, Q3_K and the IQ formats. Such a
-  file is refused, and told why.
+- Of GGUF: other families (Gemma 2 and 4, DeepSeek...), Q2_K, Q3_K and the IQ formats. Such a file is
+  refused, and told why.
+- Layers that see a number of tokens back only, as those of Gemma 3, keep the keys and values of all
+  tokens, and read those they see. The long factors of Phi, past its first length, are not used.
 - Weights of GGUF multiply in integers with AVX-512 VNNI or AMX only, but for Q4_0. Elsewhere they
   are read as floats, which is slower.
-- Models whose attention looks back a fixed number of tokens only are answered one request at a time.
 - Beyond `Limits::caches`, requests wait: none of those being answered is put aside for another.
 - MCP servers are reached over stdio only, not over HTTP, and the server does not run tools itself:
   it hands calls to its client, as the API of OpenAI does.

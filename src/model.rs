@@ -15,6 +15,7 @@ use tract_nnef::tract_core::ops::konst::Const;
 use tract_nnef::tract_core::transform::get_transform;
 use tract_transformers::WithTractTransformers;
 use tract_transformers::ops::inplace_kv_cache::InPlaceKvSdpa;
+use tract_transformers::ops::moe_ffn::OptMoeFfn;
 
 use crate::gguf;
 
@@ -328,6 +329,8 @@ fn caches(model: &TypedModel) -> Result<(Vec<DatumType>, usize)> {
             let width = keys.shape.iter().enumerate().filter(|(axis, _)| *axis != op.axis);
             let width = width.map(|(_, dim)| Ok(dim.to_usize()?)).product::<Result<usize>>()?;
             bytes += 2 * width * op.cache_dt.size_of();
+        } else if node.op_is::<OptMoeFfn>() {
+            // Its state is room to work in: it keeps nothing of the tokens.
         } else if node.op.state(&tract_nnef::internal::EvalContext::out_of_plan())?.is_some() {
             anyhow::bail!("{node} has a state that is not the cache of an attention");
         }

@@ -34,6 +34,8 @@ struct Info {
     /// The file it is in, among those of the model.
     part: usize,
     offset: u64,
+    /// Whether the network has used it.
+    read: bool,
 }
 
 /// What the file says of itself, and the rest for reading later.
@@ -104,7 +106,7 @@ impl<R: Read + Seek> Gguf<R> {
         );
         let tokenizer = self.tokenizer()?;
         let template = self.template();
-        let end = ["eos", "eot", "eom"].iter().filter_map(|name| self.special(name)).collect();
+        let end = self.ends();
         Ok(Loaded { model: self.network()?, tokenizer, template, end })
     }
 
@@ -152,7 +154,7 @@ impl<R: Read + Seek> Gguf<R> {
                 shape.insert(0, usize::try_from(read.u64()?)?);
             }
             let (kind, offset) = (read.u32()?, read.u64()?);
-            tensors.insert(name, Info { shape, kind, part: 0, offset });
+            tensors.insert(name, Info { shape, kind, part: 0, offset, read: false });
         }
         let at = end - read.left;
         let alignment = match metadata.get("general.alignment") {
@@ -203,6 +205,19 @@ impl<R: Read + Seek> Gguf<R> {
     /// The token that plays a role: `bos`, `eos`...
     fn special(&self, role: &str) -> Option<u32> {
         self.integer(&format!("tokenizer.ggml.{role}_token_id"))?.try_into().ok()
+    }
+
+    /// The tokens that end an answer. Files often give one only: others are known by their text.
+    fn ends(&self) -> Vec<u32> {
+        let given = ["eos", "eot", "eom"].iter().filter_map(|name| self.special(name));
+        let mut ends: Vec<u32> = given.collect();
+        let known =
+            ["<end_of_turn>", "<|eot_id|>", "<|eom_id|>", "<|im_end|>", "<|end|>", "<|endoftext|>"];
+        let tokens = self.strings("tokenizer.ggml.tokens").unwrap_or_default();
+        ends.extend((0..).zip(tokens).filter(|(_, t)| known.contains(&&***t)).map(|(id, _)| id));
+        ends.sort();
+        ends.dedup();
+        ends
     }
 
     fn template(&self) -> Option<Template> {
