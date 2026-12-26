@@ -16,13 +16,15 @@ use tract_nnef::tract_core::transform::get_transform;
 use tract_transformers::WithTractTransformers;
 use tract_transformers::ops::inplace_kv_cache::InPlaceKvSdpa;
 
+use crate::gguf;
+
 /// How to load a model.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Threads to compute on. All the cores by default.
     pub threads: usize,
-    /// Multiply 4-bit weights in integers, by activations rounded to 8 bits, where the processor
-    /// has the instructions: about twice as fast, and slightly less precise.
+    /// Multiply weights in 4 to 8 bits in integers, by activations rounded to 8 bits, where the processor
+    /// has the instructions: several times as fast, and slightly less precise.
     pub int8: bool,
     /// Compute in 32 bits what the model says to compute in 16. Processors with no arithmetic in 16
     /// bits, most of those of PCs, spend more time converting than computing.
@@ -60,6 +62,9 @@ pub struct Model {
     token_type: DatumType,
     vocabulary: usize,
     end: Vec<u32>,
+    /// The chat template that came with the model.
+    #[cfg_attr(not(feature = "template"), allow(dead_code))]
+    pub(crate) template: Option<gguf::Template>,
     #[cfg(feature = "json")]
     parsers: std::sync::OnceLock<llguidance::ParserFactory>,
 }
@@ -83,6 +88,35 @@ impl Model {
     pub fn from_bytes(model: &[u8], tokenizer: &[u8], options: &Options) -> Result<Arc<Model>> {
         let tokenizer = Tokenizer::from_bytes(tokenizer).map_err(|e| anyhow!(e))?;
         Self::build(nnef().model_for_read(&mut &*model)?, tokenizer, options)
+    }
+
+    /// Loads a model in the GGUF of llama.cpp, which holds its tokenizer and its chat template too.
+    ///
+    /// The network is built here, from the numbers of the file: those of the families of Llama and
+    /// of Qwen are known.
+    pub fn load_gguf(model: impl AsRef<Path>, options: &Options) -> Result<Arc<Model>> {
+        Self::build_gguf(gguf::load(model.as_ref())?, options)
+    }
+
+    /// The same, for a file that is already in memory.
+    pub fn from_gguf_bytes(model: &[u8], options: &Options) -> Result<Arc<Model>> {
+        Self::build_gguf(gguf::load_from(std::io::Cursor::new(model))?, options)
+    }
+
+    fn build_gguf(loaded: gguf::Loaded, options: &Options) -> Result<Arc<Model>> {
+        let gguf::Loaded { mut model, tokenizer, template, end } = loaded;
+        if !options.f32 {
+            get_transform("f32_to_f16")?.context("No such transform")?.transform(&mut model)?;
+        }
+        let mut model = Self::build(model, tokenizer, options)?;
+        let just_made = Arc::get_mut(&mut model).context("Just made")?;
+        just_made.template = template;
+        for token in end {
+            if !just_made.end.contains(&token) {
+                just_made.end.push(token);
+            }
+        }
+        Ok(model)
     }
 
     /// Takes a model whose first input is tokens, `[1, S]`, and first output scores, `[1, _, V]`.
@@ -125,6 +159,7 @@ impl Model {
             token_type,
             vocabulary,
             end,
+            template: None,
             #[cfg(feature = "json")]
             parsers: Default::default(),
         }))

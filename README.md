@@ -6,7 +6,7 @@ LLMs for Rust: a crate that runs a language model inside your application, on
 ```rust
 use tract_llm::{ChatTemplate, Engine, Grammar, Message, Model, Options, Request};
 
-let model = Model::load("model.nnef.tgz", "tokenizer.json", &Options::default())?;
+let model = Model::load_gguf("model.gguf", &Options::default())?;
 let template = ChatTemplate::guess(&model)?;
 let engine = Engine::new(model)?;
 
@@ -20,6 +20,10 @@ let answer = engine.generate(&request, |text| {
 
 ## What it does
 
+- **Models in GGUF**, the format of llama.cpp: the families of Llama (Mistral among them), Qwen 2 and
+  Qwen 3, in Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16 or F32. The file is all there is to have:
+  the tokenizer and the chat template are in it. Models in the NNEF of tract load too, with
+  `Model::load`.
 - **4-bit weights multiplied in integers**, with AVX-512 VNNI and AMX on x86, SDOT on ARM, and kept
   on huge pages on Linux.
 - **Speculative decoding with no second model**: what followed the same words before, in the prompt
@@ -41,10 +45,10 @@ let answer = engine.generate(&request, |text| {
   page to chat. Everything is in one program.
 
 ```sh
-cargo run --release --features server -- chat  model.nnef.tgz tokenizer.json
-cargo run --release --features server -- serve model.nnef.tgz tokenizer.json --listen 0.0.0.0:8080
-cargo run --release --features server -- ask   model.nnef.tgz tokenizer.json "Why is the sky blue?"
-cargo run --release --features server -- bench model.nnef.tgz tokenizer.json --requests 8
+cargo run --release --features server -- chat  model.gguf
+cargo run --release --features server -- serve model.gguf --listen 0.0.0.0:8080
+cargo run --release --features server -- ask   model.gguf "Why is the sky blue?"
+cargo run --release --features server -- bench model.gguf --requests 8
 ```
 
 The server has no password: listen beyond `127.0.0.1` only on a network you trust.
@@ -74,6 +78,20 @@ The machine is shared, and slow or fast by the hour: on other days llama.cpp wro
 tokens per second there, and tract-llm at 25 to 28. Only compare numbers of the same table. vLLM ran
 without its warm-up (`enable_jit_warmup=False`), which takes more memory than the 16 GB there are.
 
+Files in GGUF, the same for both, on one of the slower days: the two in turn, median (lowest to
+highest) of 3 runs, 512 tokens to read and 64 to write. llama.cpp on huge pages:
+
+| | | read, 1 request | write, 1 request | read, 8 requests | write, 8 requests |
+|---|---|---|---|---|---|
+| Qwen3-1.7B, Q4_0 | tract-llm | **641** (375 to 768) | **30.4** (21.4 to 34.1) | **668** (531 to 732) | **90.8** (72.7 to 95.2) |
+| | llama.cpp | 237 (181 to 292) | 24.2 (17.5 to 27.2) | 219 (184 to 278) | 51.5 (47.0 to 55.2) |
+| Qwen3-1.7B, Q4_K_M | tract-llm | **681** (530 to 742) | **28.5** (24.9 to 29.1) | **638** (444 to 678) | **77.6** (60.7 to 87.4) |
+| | llama.cpp | 270 (213 to 328) | 15.1 (13.2 to 21.5) | 238 (201 to 283) | 41.2 (40.4 to 42.3) |
+| Qwen3-4B, Q4_K_M | tract-llm | **245** (208 to 286) | **12.9** (11.8 to 14.4) | **263** (242 to 265) | **41.1** (39.6 to 43.5) |
+| | llama.cpp | 88 (85 to 97) | 7.7 (7.1 to 8.0) | 101 (97 to 110) | 23.4 (21.9 to 24.5) |
+| Qwen3-8B, Q4_K_M | tract-llm | **160** (143 to 160) | **7.5** (6.7 to 7.5) | **161** (once) | **30.4** (once) |
+| | llama.cpp | 63 (45 to 66) | 5.1 (4.2 to 5.1) | 57 (once) | 18.5 (once) |
+
 Through the server, on one of the slower days and before reading was made faster, short questions with
 answers of 100 tokens, all sent at once:
 
@@ -98,7 +116,10 @@ in 32, see `Options::f32`. Nothing was measured on ARM yet: its kernels are test
 
 ## What it does not do yet
 
-- Models are read in the NNEF of tract only, not in GGUF.
+- Of GGUF: other families (Gemma, Phi, mixtures of experts...), positions stretched by YaRN, Q2_K,
+  Q3_K and the IQ formats, files in several parts. Such a file is refused, and told why.
+- Weights of GGUF multiply in integers with AVX-512 VNNI or AMX only, but for Q4_0. Elsewhere they
+  are read as floats, which is slower.
 - Models whose attention looks back a fixed number of tokens only are answered one request at a time.
 - Beyond `Limits::caches`, requests wait: none of those being answered is put aside for another.
 - No draft model for the speculative decoding, no tools, no LoRA.
@@ -111,7 +132,8 @@ cargo test --features server
 ```
 
 The tests of `tests/model.rs` need a model, Qwen3 or another in ChatML, and are skipped without:
-`TRACT_LLM_MODEL=model.nnef.tgz TRACT_LLM_TOKENIZER=tokenizer.json cargo test --release`.
+`TRACT_LLM_MODEL=model.gguf cargo test --release`. With `TRACT_LLM_VOCABS`, the folder `models` of the
+sources of llama.cpp, tokenizers are held to its vocabularies and to the tokens it expects of them.
 
 The code is in Rust. The kernels of tract are in assembly, which needs a C compiler to build.
 
