@@ -65,6 +65,74 @@ struct ChatRequest {
     tools: Option<Vec<Value>>,
     tool_choice: Option<Value>,
     parallel_tool_calls: Option<bool>,
+    /// As SGLang names them.
+    regex: Option<String>,
+    ebnf: Option<String>,
+    /// As vLLM does.
+    structured_outputs: Option<StructuredOutputs>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StructuredOutputs {
+    json: Option<Value>,
+    json_object: Option<bool>,
+    regex: Option<String>,
+    choice: Option<Vec<String>>,
+    grammar: Option<String>,
+    structural_tag: Option<Value>,
+}
+
+/// A value, or its text.
+fn parsed(value: Value) -> Result<Value, Refusal> {
+    match value {
+        Value::String(text) => serde_json::from_str(&text).map_err(bad),
+        value => Ok(value),
+    }
+}
+
+/// In the syntax of xgrammar, or else in that of `llguidance`.
+fn written(grammar: String) -> Result<Grammar, Refusal> {
+    if grammar.contains("::=") {
+        return Grammar::from_ebnf(&grammar).map_err(bad);
+    }
+    Ok(Grammar::Lark(grammar))
+}
+
+/// The form that a request wants its answer in: one at most.
+fn form(body: &mut ChatRequest) -> Result<Option<Grammar>, Refusal> {
+    let mut forms = vec![];
+    match body.response_format.take() {
+        None | Some(ResponseFormat::Text) => (),
+        Some(ResponseFormat::JsonObject) => forms.push(Grammar::json_object()),
+        Some(ResponseFormat::JsonSchema { json_schema }) => {
+            forms.push(Grammar::JsonSchema(json_schema.schema))
+        }
+        Some(ResponseFormat::StructuralTag(tag)) => {
+            forms.push(Grammar::from_structural_tag(&tag).map_err(bad)?)
+        }
+    }
+    forms.extend(body.regex.take().map(Grammar::Regex));
+    forms.extend(body.ebnf.take().map(written).transpose()?);
+    let outputs = body.structured_outputs.take().unwrap_or_default();
+    if let Some(schema) = outputs.json {
+        forms.push(Grammar::JsonSchema(parsed(schema)?));
+    }
+    if outputs.json_object == Some(true) {
+        forms.push(Grammar::json_object());
+    }
+    forms.extend(outputs.regex.map(Grammar::Regex));
+    if let Some(texts) = outputs.choice {
+        forms.push(Grammar::Any(texts.into_iter().map(Grammar::Text).collect()));
+    }
+    forms.extend(outputs.grammar.map(written).transpose()?);
+    if let Some(tag) = outputs.structural_tag {
+        forms.push(Grammar::from_structural_tag(&parsed(tag)?).map_err(bad)?);
+    }
+    if forms.len() > 1 {
+        return Err(bad("An answer has one form at most"));
+    }
+    Ok(forms.pop())
 }
 
 #[derive(Deserialize)]
@@ -99,7 +167,11 @@ struct TemplateOptions {
 enum ResponseFormat {
     Text,
     JsonObject,
-    JsonSchema { json_schema: Schema },
+    JsonSchema {
+        json_schema: Schema,
+    },
+    #[serde(untagged)]
+    StructuralTag(Value),
 }
 
 #[derive(Deserialize)]
@@ -133,11 +205,12 @@ fn choice(asked: Option<Value>) -> Result<Option<Choice>, Refusal> {
 }
 
 /// The request to the engine, and what reads its answer.
-fn asked(server: &Server, body: ChatRequest) -> Result<(Request, Reader), Refusal> {
+fn asked(server: &Server, mut body: ChatRequest) -> Result<(Request, Reader), Refusal> {
     let given = |v: &Option<Value>| v.as_ref().is_some_and(|v| !v.is_null() && *v != json!([]));
     if given(&body.stop) || body.n.is_some_and(|n| n != 1) {
         return Err(bad("stop and n are not supported"));
     }
+    let mut grammar = form(&mut body)?;
     let messages: Vec<Message> = body
         .messages
         .into_iter()
@@ -155,13 +228,6 @@ fn asked(server: &Server, body: ChatRequest) -> Result<(Request, Reader), Refusa
             tool_call_id: m.tool_call_id,
         })
         .collect();
-    let mut grammar = match body.response_format {
-        None | Some(ResponseFormat::Text) => None,
-        Some(ResponseFormat::JsonObject) => Some(Grammar::json_object()),
-        Some(ResponseFormat::JsonSchema { json_schema }) => {
-            Some(Grammar::JsonSchema(json_schema.schema))
-        }
-    };
     let mut think = body.chat_template_kwargs.enable_thinking;
     if grammar.is_some() {
         // Unless it is asked to, a model that has only a form to fill does not reason first.
@@ -175,7 +241,7 @@ fn asked(server: &Server, body: ChatRequest) -> Result<(Request, Reader), Refusa
             let known = server.template.tools;
             let known = known.ok_or_else(|| bad("How this model calls tools is not known"))?;
             if grammar.is_some() {
-                return Err(bad("Either tools or a response_format"));
+                return Err(bad("Either tools or a form for the answer"));
             }
             let many = body.parallel_tool_calls.unwrap_or(true);
             grammar = Some(known.grammar(&tools, &choice, many).map_err(bad)?);

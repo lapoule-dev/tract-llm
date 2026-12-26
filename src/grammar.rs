@@ -28,8 +28,8 @@ pub enum Grammar {
     Sequence(Vec<Grammar>),
     /// Any one of these.
     Any(Vec<Grammar>),
-    /// One or several of these, with a text in between.
-    List { item: Box<Grammar>, separator: String },
+    /// From `min` to `max` of these, with a text in between.
+    List { item: Box<Grammar>, separator: String, min: usize, max: Option<usize> },
     /// A free text, some parts of which are held to a form. Within no other grammar.
     Tagged(Tagged),
 }
@@ -112,12 +112,19 @@ impl Grammar {
                 }
                 *rule += ") ";
             }
-            Grammar::List { item, separator } => {
-                item.write(trie, rule, parts)?;
+            Grammar::List { max: Some(0), .. } => *rule += "\"\" ",
+            Grammar::List { item, separator, min, max } => {
+                ensure!(max.is_none_or(|max| *min <= max), "At least {min} and at most {max:?}");
                 *rule += "(";
-                *rule += &literal(separator, trie)?;
                 item.write(trie, rule, parts)?;
-                *rule += ")* ";
+                if *max != Some(1) {
+                    *rule += "(";
+                    *rule += &literal(separator, trie)?;
+                    item.write(trie, rule, parts)?;
+                    let max = max.map_or(String::new(), |max| (max - 1).to_string());
+                    *rule += &format!("){{{},{max}}}", min.max(&1) - 1);
+                }
+                *rule += if *min == 0 { ")? " } else { ") " };
             }
             _ => bail!("A free text within another grammar"),
         }
@@ -167,6 +174,9 @@ fn literal(text: &str, trie: &TokTrie) -> Result<String> {
     }
     Ok(if rule.is_empty() { "\"\" ".into() } else { rule })
 }
+
+#[path = "forms.rs"]
+mod forms;
 
 /// What a model needs to hold answers to a form: made once, as it goes over the whole vocabulary.
 pub(crate) struct Parsers {
@@ -449,7 +459,7 @@ fn keep_end(text: &mut Vec<u8>, len: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const END: &str = "<|end|>";
@@ -490,10 +500,10 @@ mod tests {
         (tokenizer, parsers)
     }
 
-    struct Told(Tokenizer, Guide);
+    pub struct Told(Tokenizer, Guide);
 
     impl Told {
-        fn new(grammar: &Grammar, think: bool, prompt: &str) -> Told {
+        pub fn new(grammar: &Grammar, think: bool, prompt: &str) -> Told {
             let (tokenizer, parsers) = parsers();
             Told(tokenizer, parsers.guide(grammar, think, prompt).unwrap())
         }
@@ -503,6 +513,30 @@ mod tests {
             let mut scores = vec![0.; 265];
             self.1.mask(&mut scores).unwrap();
             scores[token as usize] == 0.
+        }
+
+        /// Whether a text is allowed, byte after byte or in the tokens that are forced, and may
+        /// end there.
+        pub fn takes(&mut self, text: &str) -> bool {
+            let mut left = text.as_bytes();
+            while let Some(byte) = left.first() {
+                if self.1.is_over() {
+                    return false;
+                }
+                let one = [*byte];
+                let trie = self.1.tokens.tok_trie();
+                let token = trie.token_id(&one).unwrap();
+                let mut scores = vec![0.; 265];
+                self.1.mask(&mut scores).unwrap();
+                if scores[token as usize] != 0. {
+                    return false;
+                }
+                let forced = self.1.accept(token).unwrap();
+                let forced = self.1.tokens.tok_trie().decode(&forced);
+                let Some(after) = left[1..].strip_prefix(&*forced) else { return false };
+                left = after;
+            }
+            self.1.is_over() || self.may(END)
         }
 
         /// Writes a text, all of which has to be allowed, and gives what is forced after it.
@@ -521,16 +555,19 @@ mod tests {
         }
     }
 
-    fn text(text: &str) -> Grammar {
+    pub fn text(text: &str) -> Grammar {
         Grammar::Text(text.into())
     }
 
     #[test]
     fn grammars_put_together() {
         let any = Grammar::Any(vec![Grammar::Regex("[0-9]{2}".into()), text("<call>no")]);
-        let list = Grammar::List { item: Box::new(any), separator: ", ".into() };
+        let list = |min, max| {
+            let (item, separator) = (Box::new(any.clone()), ", ".into());
+            Grammar::List { item, separator, min, max }
+        };
         let none = Grammar::Any(vec![Grammar::Sequence(vec![]), text("!")]);
-        let all = Grammar::Sequence(vec![text("[\"a\n"), list, text("]"), none]);
+        let all = Grammar::Sequence(vec![text("[\"a\n"), list(1, None), text("]"), none]);
         let mut told = Told::new(&all, false, "");
         assert_eq!(told.write("["), "\"a\n");
         assert!(told.may("<call>") && !told.may("<") && !told.may("n"));
@@ -542,6 +579,20 @@ mod tests {
         assert!(told.may("!") && told.may(END) && !told.may("ok"));
         told.write("!");
         assert!(told.1.is_over());
+        // As many as said.
+        let mut told = Told::new(&list(0, Some(2)), false, "");
+        assert!(told.may(END) && told.may("1"));
+        told.write("12");
+        assert!(told.may(END) && told.may(","));
+        told.write(",");
+        assert!(!told.may(END));
+        told.write("34");
+        assert!(told.1.is_over());
+        let mut told = Told::new(&list(2, None), false, "");
+        assert!(!told.may(END));
+        assert_eq!(told.write("12"), ", ");
+        let mut told = Told::new(&list(0, Some(0)), false, "");
+        assert!(told.may(END) && !told.may("1"));
     }
 
     fn calls(required: bool, many: bool, at_start: bool) -> Grammar {
