@@ -144,6 +144,11 @@ impl Engine {
         &self.model
     }
 
+    pub(crate) fn send(&self, job: Job) -> Result<()> {
+        let jobs = self.jobs.as_ref().expect("Until it is dropped");
+        jobs.send(job).ok().context("The engine stopped")
+    }
+
     /// Answers a request. `on_text` gets the text as it comes, and may stop it.
     pub fn generate(
         &self,
@@ -165,14 +170,14 @@ impl Engine {
         let job = Job {
             request: request.clone(),
             prompt,
+            score_from: None,
             #[cfg(feature = "json")]
             guide,
             start,
             events,
             cancelled: Arc::downgrade(&stop),
         };
-        let jobs = self.jobs.as_ref().expect("Until it is dropped");
-        jobs.send(job).ok().context("The engine stopped")?;
+        self.send(job)?;
         // The text and the tokens the caller had when it stopped the answer: some more may come
         // before the engine knows.
         let (mut text, mut stopped) = (String::new(), None);
@@ -185,7 +190,7 @@ impl Engine {
                         stopped = Some(tokens);
                     }
                 }
-                Event::Text(..) => (),
+                Event::Text(..) | Event::Scored(_) => (),
                 Event::End(answer) => {
                     let mut answer = answer?;
                     if let Some(tokens) = stopped {

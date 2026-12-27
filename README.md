@@ -38,17 +38,28 @@ let answer = engine.generate(&request, |text| {
   values within a budget of memory, as the RadixAttention of SGLang does. Requests that come
   together and start alike wait for the first of them to read what they share.
 - **Answers held to a JSON schema**, a regular expression or a grammar. Tokens that can only be
-  what they are do not wait for the model.
+  what they are do not wait for the model. The model may reason first, freely: the form starts after
+  its reasoning. A form may also start at a tag only, in the middle of a free text. Grammars are kept
+  compiled for the requests that come with the same.
+- **Tools**, for the models that call them as Qwen, Llama 3, xLAM 2 or MiniCPM 5 do. Arguments are
+  held to the schema of the tool. An `Agent` runs the tools the model asks for, yours in Rust or those
+  of MCP servers over stdio, until it can answer.
+- **The most likely of several texts**, with `Engine::choose`: nothing is written, and the three ways
+  of SGLang to compare texts of several lengths are there.
 - Temperature, top-k, top-p, min-p, repetition penalty, seed.
 - Chat templates of `tokenizer_config.json`.
-- With the feature `server`: the chat completions of the API of OpenAI, streamed or not, and a
-  page to chat. Everything is in one program.
+- With the feature `server`: the chat completions of the API of OpenAI, streamed or not, with tools
+  and `response_format`, and a page to chat. `regex`, `ebnf`, `structural_tag` and
+  `structured_outputs` are taken as SGLang and vLLM name them. `/v1/choices` chooses among texts.
+  Everything is in one program.
 
 ```sh
 cargo run --release --features server -- chat  model.gguf
 cargo run --release --features server -- serve model.gguf --listen 0.0.0.0:8080
 cargo run --release --features server -- ask   model.gguf "Why is the sky blue?"
 cargo run --release --features server -- bench model.gguf --requests 8
+# With the tools of an MCP server. Each call is asked for before it runs, unless `--yes` is given.
+cargo run --release --features server -- chat  model.gguf --mcp "npx -y @modelcontextprotocol/server-filesystem ."
 ```
 
 The server has no password: listen beyond `127.0.0.1` only on a network you trust.
@@ -122,7 +133,10 @@ in 32, see `Options::f32`. Nothing was measured on ARM yet: its kernels are test
   are read as floats, which is slower.
 - Models whose attention looks back a fixed number of tokens only are answered one request at a time.
 - Beyond `Limits::caches`, requests wait: none of those being answered is put aside for another.
-- No draft model for the speculative decoding, no tools, no LoRA.
+- MCP servers are reached over stdio only, not over HTTP, and the server does not run tools itself:
+  it hands calls to its client, as the API of OpenAI does.
+- Tools or a form for the answer, not both in one request. No `stop` nor `n` in the API.
+- No draft model for the speculative decoding, no LoRA.
 - No GPU: the CUDA and Metal of tract are not used.
 
 ## Tests
@@ -131,7 +145,7 @@ in 32, see `Options::f32`. Nothing was measured on ARM yet: its kernels are test
 cargo test --features server
 ```
 
-The tests of `tests/model.rs` need a model, Qwen3 or another in ChatML, and are skipped without:
+The tests of `tests/model.rs` and `tests/server.rs` need a model, Qwen3 or another in ChatML, and are skipped without:
 `TRACT_LLM_MODEL=model.gguf cargo test --release`. With `TRACT_LLM_VOCABS`, the folder `models` of the
 sources of llama.cpp, tokenizers are held to its vocabularies and to the tokens it expects of them.
 

@@ -19,6 +19,7 @@ pub mod agent;
 mod batch;
 #[cfg(feature = "template")]
 pub mod chat;
+pub mod choices;
 mod draft;
 pub mod engine;
 mod gguf;

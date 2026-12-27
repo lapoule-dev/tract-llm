@@ -42,5 +42,13 @@ clap = { version = "4", features = ["derive"], optional = true }
 name = "tract-llm"
 required-features = ["server"]
 
+[[test]]
+name = "model"
+required-features = ["template", "json"]
+
+[[test]]
+name = "server"
+required-features = ["server"]
+
 [profile.release]
 codegen-units = 16
