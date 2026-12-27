@@ -31,14 +31,21 @@ struct Info {
     /// As in tract, the rows first: GGUF has it the other way around.
     shape: Vec<usize>,
     kind: u32,
+    /// The file it is in, among those of the model.
+    part: usize,
     offset: u64,
 }
 
 /// What the file says of itself, and the rest for reading later.
 pub(crate) struct Gguf<R> {
-    from: R,
+    parts: Vec<Part<R>>,
     metadata: HashMap<String, Value>,
     tensors: HashMap<String, Info>,
+}
+
+/// One of the files that a model may be cut into.
+struct Part<R> {
+    from: R,
     /// Where tensors start, and where the file ends.
     data: u64,
     end: u64,
@@ -63,20 +70,61 @@ pub(crate) struct Template {
 }
 
 pub(crate) fn load(path: &Path) -> Result<Loaded> {
-    let file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
-    load_from(BufReader::with_capacity(1 << 20, file))
-        .with_context(|| format!("Loading {}", path.display()))
+    let open = |path: &Path| {
+        let file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
+        Gguf::open(BufReader::with_capacity(1 << 20, file))
+            .with_context(|| format!("Loading {}", path.display()))
+    };
+    let mut file = open(path)?;
+    let count = file.count_of_parts();
+    if count > 1 {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        let end = format!("-00001-of-{count:05}.gguf");
+        let start = name.strip_suffix(&end).with_context(|| {
+            format!("{name} is one of {count} parts: load the first, whose name ends with {end}")
+        })?;
+        for ix in 2..=count {
+            file.join(open(&path.with_file_name(format!("{start}-{ix:05}-of-{count:05}.gguf")))?)?;
+        }
+    }
+    file.load().with_context(|| format!("Loading {}", path.display()))
 }
 
 pub(crate) fn load_from<R: Read + Seek>(from: R) -> Result<Loaded> {
-    let mut file = Gguf::open(from)?;
-    let tokenizer = file.tokenizer()?;
-    let template = file.template();
-    let end = ["eos", "eot", "eom"].iter().filter_map(|name| file.special(name)).collect();
-    Ok(Loaded { model: file.network()?, tokenizer, template, end })
+    Gguf::open(from)?.load()
 }
-
 impl<R: Read + Seek> Gguf<R> {
+    fn load(mut self) -> Result<Loaded> {
+        let (count, tensors) = (self.count_of_parts(), self.integer("split.tensors.count"));
+        ensure!(self.parts.len() == count, "{} of the {count} parts are there", self.parts.len());
+        ensure!(
+            count == 1 || tensors.is_none_or(|n| n == self.tensors.len() as i64),
+            "The parts hold {} tensors rather than {tensors:?}",
+            self.tensors.len()
+        );
+        let tokenizer = self.tokenizer()?;
+        let template = self.template();
+        let end = ["eos", "eot", "eom"].iter().filter_map(|name| self.special(name)).collect();
+        Ok(Loaded { model: self.network()?, tokenizer, template, end })
+    }
+
+    fn count_of_parts(&self) -> usize {
+        self.integer("split.count").map_or(1, |count| count.max(1) as usize)
+    }
+
+    /// Adds the tensors of the part that comes next.
+    fn join(&mut self, next: Gguf<R>) -> Result<()> {
+        let ix = self.parts.len();
+        let said = next.integer("split.no");
+        ensure!(said == Some(ix as i64), "Part {ix}, from 0, says it is {said:?}");
+        for (name, info) in next.tensors {
+            let twice = self.tensors.insert(name.clone(), Info { part: ix, ..info }).is_some();
+            ensure!(!twice, "{name} is in two parts");
+        }
+        self.parts.extend(next.parts);
+        Ok(())
+    }
+
     pub(crate) fn open(mut from: R) -> Result<Gguf<R>> {
         let end = from.seek(SeekFrom::End(0))?;
         from.rewind()?;
@@ -104,7 +152,7 @@ impl<R: Read + Seek> Gguf<R> {
                 shape.insert(0, usize::try_from(read.u64()?)?);
             }
             let (kind, offset) = (read.u32()?, read.u64()?);
-            tensors.insert(name, Info { shape, kind, offset });
+            tensors.insert(name, Info { shape, kind, part: 0, offset });
         }
         let at = end - read.left;
         let alignment = match metadata.get("general.alignment") {
@@ -112,7 +160,8 @@ impl<R: Read + Seek> Gguf<R> {
             Some(Value::Integer(n)) if *n > 0 && *n % 8 == 0 => *n as u64,
             Some(other) => bail!("Wrong alignment: {other:?}"),
         };
-        Ok(Gguf { from, metadata, tensors, data: at.next_multiple_of(alignment), end })
+        let part = Part { from, data: at.next_multiple_of(alignment), end };
+        Ok(Gguf { parts: vec![part], metadata, tensors })
     }
 
     fn string(&self, key: &str) -> Result<&str> {

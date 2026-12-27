@@ -169,12 +169,21 @@ fn by_the_book(file: &Writer, tokens: &[i64], pairs: bool) -> Vec<f32> {
         x.iter().zip(weights).map(|(x, w)| x * w / (mean + 1e-5).sqrt()).collect()
     };
     let factors = find("rope_freqs.weight").map(|f| f.0);
+    let stretched = file.metadata.iter().any(|entry| entry.0.ends_with("rope.scaling.type"));
     let turn = |x: &mut [f32], position: usize| {
         for i in 0..HEAD / 2 {
             let factor = factors.as_ref().map_or(1., |f| f[i]);
-            let angle = position as f32 / 10000f32.powf(2. * i as f32 / HEAD as f32) / factor;
+            let mut angle = position as f32 / 10000f32.powf(2. * i as f32 / HEAD as f32) / factor;
+            let mut size = 1.;
+            if stretched {
+                // YaRN by 4 from 512 positions: pairs are kept up to that of 32 turns, 0.81 taken
+                // for 0, and slowed down fully from that of one, 3.82 taken for 4.
+                let kept = (1. - i as f32 / 4.).max(0.);
+                angle *= kept + (1. - kept) / 4.;
+                size = 1. + 0.1 * 4f32.ln();
+            }
             let (a, b) = if pairs { (2 * i, 2 * i + 1) } else { (i, i + HEAD / 2) };
-            let (cos, sin) = (angle.cos(), angle.sin());
+            let (cos, sin) = (angle.cos() * size, angle.sin() * size);
             (x[a], x[b]) = (x[a] * cos - x[b] * sin, x[b] * cos + x[a] * sin);
         }
     };
@@ -262,6 +271,88 @@ fn networks_are_those_of_the_book() {
         apart.tensor(&format!("blk.{layer}.attn_q.bias"), &[len], &noise(80, len));
     }
     assert_close(&scores(&apart, &TOKENS), &by_the_book(&apart, &TOKENS, true));
+}
+
+#[test]
+fn positions_stretched_by_yarn() {
+    let mut file = small("qwen3");
+    file.set("qwen3.rope.scaling.type", 8, text("yarn"));
+    file.set("qwen3.rope.scaling.factor", 6, 4f32.to_le_bytes().into());
+    file.number("qwen3.rope.scaling.original_context_length", 512);
+    let expected = by_the_book(&file, &TOKENS, false);
+    assert_close(&scores(&file, &TOKENS), &expected);
+    // Not the same as without, for this to tell something.
+    let plain = scores(&small("qwen3"), &TOKENS);
+    assert!(plain.iter().zip(&expected).any(|(a, b)| (a - b).abs() > 0.01));
+    // Made as sharp for the values as for the attention, the lengths do not change.
+    let turning = |file: &Writer| {
+        Gguf::open(Cursor::new(file.bytes())).unwrap().turning("qwen3", HEAD).unwrap()
+    };
+    assert!((turning(&file).size - 1.13863).abs() < 1e-5);
+    file.set("qwen3.rope.scaling.yarn_log_multiplier", 6, 1f32.to_le_bytes().into());
+    assert_eq!(turning(&file).size, 1.);
+    // From 32 turns to one, unless told otherwise.
+    let speeds = |file: &Writer| {
+        let turning = Gguf::open(Cursor::new(file.bytes())).unwrap().turning("qwen3", 64).unwrap();
+        turning.frequencies
+    };
+    let own = speeds(&file);
+    for (key, usual, other) in [("yarn_beta_slow", 1f32, 2f32), ("yarn_beta_fast", 32., 8.)] {
+        let mut told = file.clone();
+        told.set(&format!("qwen3.rope.scaling.{key}"), 6, usual.to_le_bytes().into());
+        assert_eq!(speeds(&told), own);
+        told.set(&format!("qwen3.rope.scaling.{key}"), 6, other.to_le_bytes().into());
+        assert_ne!(speeds(&told), own);
+    }
+}
+
+/// A file cut in three, as `llama-gguf-split` does.
+#[test]
+fn files_in_several_parts() {
+    let whole = small("llama");
+    let part = |ix: u16, tensors: &[(String, Vec<usize>, u32, Vec<u8>)]| {
+        let mut part = Writer { tensors: tensors.to_vec(), ..Default::default() };
+        if ix == 0 {
+            part.metadata = whole.metadata.clone();
+        }
+        part.set("split.no", 2, ix.to_le_bytes().into());
+        part.set("split.count", 2, 3u16.to_le_bytes().into());
+        let count = whole.tensors.len() as i32;
+        part.set("split.tensors.count", 5, count.to_le_bytes().into());
+        part
+    };
+    let parts = [
+        part(0, &[]),
+        part(1, &whole.tensors[..7]),
+        part(2, &whole.tensors[7..]),
+        part(2, &whole.tensors[8..]),
+        part(2, &whole.tensors[6..]),
+    ];
+    let folder = std::env::temp_dir().join(format!("tract-llm-parts-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = |ix: usize| folder.join(format!("small-{ix:05}-of-00003.gguf"));
+    let load_with = |three: [usize; 3]| {
+        for (ix, part) in three.into_iter().enumerate() {
+            std::fs::write(path(ix + 1), parts[part].bytes()).unwrap();
+        }
+        load(&path(1)).map(|loaded| {
+            let plan = loaded.model.into_optimized().unwrap().into_runnable().unwrap();
+            let scores = plan.run(tvec!(tensor2(&[TOKENS]).into_tvalue())).unwrap();
+            scores[0].to_plain_array_view::<f32>().unwrap().iter().copied().collect::<Vec<f32>>()
+        })
+    };
+    assert_eq!(load_with([0, 1, 2]).unwrap(), scores(&whole, &TOKENS));
+    let error = |found: Result<Vec<f32>>| format!("{:#}", found.unwrap_err());
+    assert!(error(load_with([0, 2, 1])).contains("says it is"));
+    assert!(error(load_with([0, 1, 3])).contains("rather than"));
+    assert!(error(load_with([0, 1, 4])).contains("in two parts"));
+    let from = |path: &Path| format!("{:#}", load(path).err().unwrap());
+    assert!(from(&path(2)).contains("load the first"));
+    std::fs::remove_file(path(3)).unwrap();
+    assert!(from(&path(1)).contains("00003-of-00003"));
+    let alone = load_from(Cursor::new(parts[0].bytes())).err().unwrap();
+    assert!(format!("{alone:#}").contains("1 of the 3 parts"));
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 /// Weights in blocks have their rows put in order as those in floats have.
@@ -361,7 +452,7 @@ fn wrong_files_are_errors() {
     assert!(unknown.contains("rwkv") && unknown.contains("qwen3"), "{unknown}");
     assert!(with(&|f| f.set("tokenizer.ggml.pre", 8, text("new"))).contains("\"new\""));
     assert!(with(&|f| f.number("llama.expert_count", 8)).contains("expert_count"));
-    assert!(with(&|f| f.set("llama.rope.scaling.type", 8, text("yarn"))).contains("yarn"));
+    assert!(with(&|f| f.set("llama.rope.scaling.type", 8, text("longrope"))).contains("longrope"));
     assert!(with(&|f| f.tensors[3].2 = 16).contains("kind 16"));
     assert!(with(&|f| f.tensors[3].1 = vec![WIDTH / 2, 2 * WIDTH]).contains("rather than"));
     assert!(with(&|f| f.number("llama.attention.head_count", 0)).contains("0 heads"));
