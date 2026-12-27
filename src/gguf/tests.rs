@@ -150,8 +150,41 @@ fn assert_close(found: &[f32], expected: &[f32]) {
     }
 }
 
-/// The same network by the book, with nothing of tract.
+/// What the book says of a family, and the file does not in a way that is read here.
+#[derive(Clone)]
+struct Book {
+    pairs: bool,
+    gelu: bool,
+    embedded: f32,
+    added: f32,
+    scores: f32,
+    attention: f32,
+    /// How many numbers of a head turn.
+    turned: usize,
+    /// What those numbers are multiplied by.
+    size: f32,
+    /// How many positions the first layer sees, whose turns go down from 100 then.
+    window: Option<usize>,
+}
+
+const PLAIN: Book = Book {
+    pairs: false,
+    gelu: false,
+    embedded: 1.,
+    added: 1.,
+    scores: 1.,
+    attention: 0.25,
+    turned: HEAD,
+    size: 1.,
+    window: None,
+};
+
 fn by_the_book(file: &Writer, tokens: &[i64], pairs: bool) -> Vec<f32> {
+    by_a_book(file, tokens, &Book { pairs, ..PLAIN })
+}
+
+/// The same network by the book, with nothing of tract.
+fn by_a_book(file: &Writer, tokens: &[i64], book: &Book) -> Vec<f32> {
     let find = |name: &str| {
         let found = file.tensors.iter().find(|t| t.0 == name)?;
         let floats = found.3.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b));
@@ -170,11 +203,12 @@ fn by_the_book(file: &Writer, tokens: &[i64], pairs: bool) -> Vec<f32> {
     };
     let factors = find("rope_freqs.weight").map(|f| f.0);
     let stretched = file.metadata.iter().any(|entry| entry.0.ends_with("rope.scaling.type"));
-    let turn = |x: &mut [f32], position: usize| {
-        for i in 0..HEAD / 2 {
+    let turn = |x: &mut [f32], position: usize, base: f32| {
+        let turned = book.turned;
+        for i in 0..turned / 2 {
             let factor = factors.as_ref().map_or(1., |f| f[i]);
-            let mut angle = position as f32 / 10000f32.powf(2. * i as f32 / HEAD as f32) / factor;
-            let mut size = 1.;
+            let mut angle = position as f32 / base.powf(2. * i as f32 / turned as f32) / factor;
+            let mut size = book.size;
             if stretched {
                 // YaRN by 4 from 512 positions: pairs are kept up to that of 32 turns, 0.81 taken
                 // for 0, and slowed down fully from that of one, 3.82 taken for 4.
@@ -182,15 +216,29 @@ fn by_the_book(file: &Writer, tokens: &[i64], pairs: bool) -> Vec<f32> {
                 angle *= kept + (1. - kept) / 4.;
                 size = 1. + 0.1 * 4f32.ln();
             }
-            let (a, b) = if pairs { (2 * i, 2 * i + 1) } else { (i, i + HEAD / 2) };
+            let (a, b) = if book.pairs { (2 * i, 2 * i + 1) } else { (i, i + turned / 2) };
             let (cos, sin) = (angle.cos() * size, angle.sin() * size);
             (x[a], x[b]) = (x[a] * cos - x[b] * sin, x[b] * cos + x[a] * sin);
         }
     };
     let (table, _) = find("token_embd.weight").unwrap();
+    let row = |t: &i64| table[*t as usize * WIDTH..][..WIDTH].iter();
     let mut hidden: Vec<Vec<f32>> =
-        tokens.iter().map(|t| table[*t as usize * WIDTH..][..WIDTH].to_vec()).collect();
+        tokens.iter().map(|t| row(t).map(|x| x * book.embedded).collect()).collect();
+    let act = |x: f32| match book.gelu {
+        true => {
+            let inner = (2. / std::f32::consts::PI).sqrt() * (x + 0.044715 * x.powi(3));
+            0.5 * x * (1. + inner.tanh())
+        }
+        false => x / (1. + (-x).exp()),
+    };
+    let feed_forward = |x: &[f32], [gate, up, down]: [&str; 3]| {
+        let gated = linear(gate, x).into_iter().zip(linear(up, x)).map(|(g, u)| act(g) * u);
+        linear(down, &gated.collect::<Vec<_>>())
+    };
     for layer in 0..2 {
+        let window = book.window.filter(|_| layer == 0);
+        let base = if window.is_some() { 100. } else { 10000. };
         let name = |what: &str| format!("blk.{layer}.{what}");
         let normed: Vec<_> = hidden.iter().map(|x| norm(&name("attn_norm"), x)).collect();
         let heads = |what: &str| -> Vec<Vec<Vec<f32>>> {
@@ -199,7 +247,7 @@ fn by_the_book(file: &Writer, tokens: &[i64], pairs: bool) -> Vec<f32> {
                 let heads = all.chunks(HEAD).map(|head| {
                     let mut head = norm(&name(&format!("{what}_norm")), head);
                     if what != "attn_v" {
-                        turn(&mut head, position);
+                        turn(&mut head, position, base);
                     }
                     head
                 });
@@ -211,31 +259,72 @@ fn by_the_book(file: &Writer, tokens: &[i64], pairs: bool) -> Vec<f32> {
         for (at, hidden) in hidden.iter_mut().enumerate() {
             let mut read = vec![];
             for head in 0..HEADS {
-                let weights = (0..=at).map(|from| {
+                let first = window.map_or(0, |window| (at + 1).saturating_sub(window));
+                let weights = (first..=at).map(|from| {
                     let dot = q[at][head].iter().zip(&k[from][head / 2]).map(|(a, b)| a * b);
-                    (dot.sum::<f32>() / (HEAD as f32).sqrt()).exp()
+                    (dot.sum::<f32>() * book.attention).exp()
                 });
                 let weights: Vec<f32> = weights.collect();
                 let total: f32 = weights.iter().sum();
                 read.extend((0..HEAD).map(|i| {
-                    let sum = weights.iter().zip(&v).map(|(w, v)| w * v[head / 2][i]);
+                    let sum = weights.iter().zip(&v[first..]).map(|(w, v)| w * v[head / 2][i]);
                     sum.sum::<f32>() / total
                 }));
             }
             let read = linear(&name("attn_output"), &read);
-            hidden.iter_mut().zip(read).for_each(|(x, y)| *x += y);
+            let read = norm(&name("post_attention_norm"), &read);
+            hidden.iter_mut().zip(read).for_each(|(x, y)| *x += y * book.added);
             let normed = norm(&name("ffn_norm"), hidden);
-            let gate = linear(&name("ffn_gate"), &normed);
-            let up = linear(&name("ffn_up"), &normed);
-            let inner: Vec<f32> =
-                gate.iter().zip(up).map(|(g, u)| g / (1. + (-g).exp()) * u).collect();
-            let down = linear(&name("ffn_down"), &inner);
-            hidden.iter_mut().zip(down).for_each(|(x, y)| *x += y);
+            let changed = match find(&name("ffn_gate_inp.weight")) {
+                None => feed_forward(
+                    &normed,
+                    ["ffn_gate", "ffn_up", "ffn_down"].map(name).each_ref().map(|n| &**n),
+                ),
+                Some(_) => {
+                    // The two best, by their parts of the two.
+                    let suits = linear(&name("ffn_gate_inp"), &normed);
+                    let mut best: Vec<usize> = (0..suits.len()).collect();
+                    best.sort_by(|a, b| suits[*b].total_cmp(&suits[*a]));
+                    let total: f32 = best[..2].iter().map(|e| suits[*e].exp()).sum();
+                    let mut changed = vec![0.; WIDTH];
+                    for e in &best[..2] {
+                        let names = ["gate", "up", "down"].map(|w| name(&format!("ffn_{w}.{e}")));
+                        let read = feed_forward(&normed, names.each_ref().map(|n| &**n));
+                        let part = suits[*e].exp() / total;
+                        changed.iter_mut().zip(read).for_each(|(x, y)| *x += y * part);
+                    }
+                    if find(&name("ffn_up_shexp.weight")).is_some() {
+                        let names = ["ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"].map(name);
+                        let shared = feed_forward(&normed, names.each_ref().map(|n| &**n));
+                        changed.iter_mut().zip(shared).for_each(|(x, y)| *x += y);
+                    }
+                    changed
+                }
+            };
+            let changed = norm(&name("post_ffw_norm"), &changed);
+            hidden.iter_mut().zip(changed).for_each(|(x, y)| *x += y * book.added);
         }
     }
     let last = norm("output_norm", hidden.last().unwrap());
     let head = if find("output.weight").is_some() { "output" } else { "token_embd" };
-    linear(head, &last)
+    linear(head, &last).into_iter().map(|score| score * book.scores).collect()
+}
+
+/// Token after token from the caches, as all at once.
+fn assert_answers(file: &Writer) {
+    let model = crate::Model::from_gguf_bytes(&file.bytes(), &Default::default()).unwrap();
+    assert!(model.shares());
+    let engine = crate::Engine::new(model).unwrap();
+    let request = crate::Request { max_tokens: 12, ..crate::Request::new("dbebfc") };
+    let answer = engine.generate(&request, |_| std::ops::ControlFlow::Continue(())).unwrap();
+    let mut tokens = TOKENS.to_vec();
+    for token in &answer.tokens {
+        let scores = scores(file, &tokens);
+        let best = (0..scores.len()).max_by(|a, b| scores[*a].total_cmp(&scores[*b])).unwrap();
+        assert_eq!(best as u32, *token);
+        tokens.push(best as i64);
+    }
+    assert!(answer.tokens.len() > 3, "{:?}", answer.tokens);
 }
 
 const TOKENS: [i64; 6] = [3, 1, 4, 1, 5, 2];
@@ -271,6 +360,164 @@ fn networks_are_those_of_the_book() {
         apart.tensor(&format!("blk.{layer}.attn_q.bias"), &[len], &noise(80, len));
     }
     assert_close(&scores(&apart, &TOKENS), &by_the_book(&apart, &TOKENS, true));
+}
+
+fn float(value: f32) -> Vec<u8> {
+    value.to_le_bytes().into()
+}
+
+/// Scales, norms after the attention and the feed-forward, and a layer that sees three positions.
+#[test]
+fn networks_of_gemma() {
+    let mut file = small("gemma3");
+    for layer in 0..2 {
+        for (seed, what) in ["post_attention_norm", "post_ffw_norm"].into_iter().enumerate() {
+            let values = noise(90 + seed + 2 * layer, WIDTH);
+            file.tensor(&format!("blk.{layer}.{what}.weight"), &[WIDTH], &values);
+        }
+        for what in ["q", "k"] {
+            let values = noise(60 + layer, HEAD);
+            file.tensor(&format!("blk.{layer}.attn_{what}_norm.weight"), &[HEAD], &values);
+        }
+    }
+    let mut book = Book { gelu: true, embedded: 8., ..PLAIN };
+    let all = by_a_book(&file, &TOKENS, &book);
+    assert_close(&scores(&file, &TOKENS), &all);
+    file.number("gemma3.attention.sliding_window", 3);
+    file.set("gemma3.rope.freq_base_swa", 6, float(100.));
+    file.number("gemma3.attention.sliding_window_pattern", 2);
+    book.window = Some(3);
+    let near = by_a_book(&file, &TOKENS, &book);
+    assert!(near.iter().zip(&all).any(|(a, b)| (a - b).abs() > 0.01));
+    assert_close(&scores(&file, &TOKENS), &near);
+    let layers = list(7, vec![vec![1], vec![0]]);
+    file.set("gemma3.attention.sliding_window_pattern", 9, layers);
+    assert_close(&scores(&file, &TOKENS), &near);
+    assert_answers(&file);
+    // Where the window ends the turns go down from 10000, whatever they do elsewhere.
+    file.set("gemma3.rope.freq_base", 6, float(1e6));
+    file.set("gemma3.rope.freq_base_swa", 6, float(1e4));
+    let told = scores(&file, &TOKENS);
+    file.metadata.retain(|entry| entry.0 != "gemma3.rope.freq_base_swa");
+    assert_eq!(scores(&file, &TOKENS), told);
+    // The first one has no window.
+    let book = Book { window: None, ..book };
+    let first = small("gemma");
+    assert_close(&scores(&first, &TOKENS), &by_a_book(&first, &TOKENS, &book));
+}
+
+/// Queries, keys and values in one tensor, the feed-forward in two, and heads that turn in part.
+#[test]
+fn networks_of_phi() {
+    let apart = small("phi3");
+    let mut file = apart.clone();
+    file.tensors.retain(|t| {
+        !["attn_q.", "attn_k.", "attn_v.", "ffn_gate.", "ffn_up."].iter().any(|n| t.0.contains(n))
+    });
+    for layer in 0..2 {
+        let join = |file: &mut Writer, names: &[&str], to: &str| {
+            let parts = names.iter().map(|name| {
+                let name = format!("blk.{layer}.{name}.weight");
+                &apart.tensors.iter().find(|t| t.0 == name).unwrap().3
+            });
+            let bytes = parts.flatten().copied().collect::<Vec<u8>>();
+            let shape = vec![bytes.len() / 4 / WIDTH, WIDTH];
+            file.tensors.push((format!("blk.{layer}.{to}.weight"), shape, 0, bytes));
+        };
+        join(&mut file, &["attn_q", "attn_k", "attn_v"], "attn_qkv");
+        join(&mut file, &["ffn_gate", "ffn_up"], "ffn_up");
+    }
+    assert_close(&scores(&file, &TOKENS), &by_the_book(&apart, &TOKENS, false));
+    file.number("phi3.rope.dimension_count", 12);
+    let book = Book { turned: 12, ..PLAIN };
+    let expected = by_a_book(&apart, &TOKENS, &book);
+    assert_close(&scores(&file, &TOKENS), &expected);
+    // Each pair by a factor of its own.
+    let factors = [1., 1.5, 2., 3., 5., 8.];
+    file.set("phi3.rope.scaling.type", 8, text("longrope"));
+    file.tensor("rope_factors_short.weight", &[6], &factors);
+    file.tensor("rope_factors_long.weight", &[6], &[9.; 6]);
+    let mut slowed = apart.clone();
+    slowed.tensor("rope_freqs.weight", &[6], &factors);
+    assert_close(&scores(&file, &TOKENS), &by_a_book(&slowed, &TOKENS, &book));
+    // Numbers that turn are longer for it, the others not.
+    file.set("phi3.rope.scaling.attn_factor", 6, float(1.5));
+    let longer = Book { size: 1.5, ..book };
+    assert_close(&scores(&file, &TOKENS), &by_a_book(&slowed, &TOKENS, &longer));
+}
+
+#[test]
+fn networks_of_granite() {
+    let mut file = small("granite");
+    for (key, value) in [
+        ("embedding_scale", 12.),
+        ("residual_scale", 0.22),
+        ("logit_scale", 8.),
+        ("attention.scale", 0.1),
+    ] {
+        file.set(&format!("granite.{key}"), 6, float(value));
+    }
+    let book =
+        Book { pairs: true, embedded: 12., added: 0.22, scores: 0.125, attention: 0.1, ..PLAIN };
+    assert_close(&scores(&file, &TOKENS), &by_a_book(&file, &TOKENS, &book));
+}
+
+/// Two experts out of five, whose weights are in floats, or in blocks.
+#[test]
+fn networks_with_experts() {
+    for (family, shared) in [("llama", false), ("qwen3moe", false), ("granitemoe", true)] {
+        let mut file = small(family);
+        file.tensors.retain(|t| !t.0.contains("ffn_") || t.0.contains("ffn_norm"));
+        file.number(&format!("{family}.expert_count"), 5);
+        file.number(&format!("{family}.expert_used_count"), 2);
+        let mut alone = file.clone();
+        for layer in 0..2 {
+            let gate = (format!("blk.{layer}.ffn_gate_inp.weight"), noise(100 + layer, 5 * WIDTH));
+            file.tensor(&gate.0, &[5, WIDTH], &gate.1);
+            alone.tensor(&gate.0, &[5, WIDTH], &gate.1);
+            for (seed, (what, m, k)) in
+                [("gate", INNER, WIDTH), ("up", INNER, WIDTH), ("down", WIDTH, INNER)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let name = |kind: &str| format!("blk.{layer}.ffn_{what}{kind}.weight");
+                let all = noise(110 + 10 * layer + seed, 5 * m * k);
+                file.tensor(&name("_exps"), &[5, m, k], &all);
+                for (e, one) in all.chunks(m * k).enumerate() {
+                    alone.tensor(&name(&format!(".{e}")), &[m, k], one);
+                }
+                if shared {
+                    for file in [&mut file, &mut alone] {
+                        file.tensor(&name("_shexp"), &[m, k], &noise(140 + seed, m * k));
+                    }
+                }
+            }
+        }
+        let expected = by_the_book(&alone, &TOKENS, family != "qwen3moe");
+        assert_close(&scores(&file, &TOKENS), &expected);
+        assert_answers(&file);
+        // In blocks, as in floats that have the same values.
+        let mut blocks = file.clone();
+        for tensor in blocks.tensors.iter_mut().filter(|t| t.0.contains("_exps")) {
+            let floats: Vec<f32> =
+                tensor.3.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            tensor.3 = Q4_0.quant_f32(&floats).unwrap().to_vec();
+            tensor.2 = 2;
+        }
+        let mut rounded = file.clone();
+        for (to, from) in rounded.tensors.iter_mut().zip(&blocks.tensors) {
+            if from.2 == 2 {
+                let floats = Q4_0.dequant_f32(&from.3).unwrap();
+                let floats = floats.to_plain_array_view::<f32>().unwrap();
+                to.3 = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+            }
+        }
+        let expected = scores(&rounded, &TOKENS);
+        let largest = expected.iter().fold(0f32, |a, b| a.max(b.abs()));
+        for (found, expected) in scores(&blocks, &TOKENS).iter().zip(&expected) {
+            assert!((found - expected).abs() < 0.03 * largest, "{family}: {found} {expected}");
+        }
+    }
 }
 
 #[test]
@@ -414,18 +661,12 @@ fn answers_come_with_no_other_file() {
         let prompt = template.prompt(&[crate::Message::new("user", "hi")], None).unwrap();
         assert_eq!(prompt, "hi<end>");
     }
-    let engine = crate::Engine::new(model).unwrap();
-    let request = crate::Request { max_tokens: 12, ..crate::Request::new("dbebfc") };
-    let answer = engine.generate(&request, |_| std::ops::ControlFlow::Continue(())).unwrap();
-    // Token after token from the caches, as all at once.
-    let mut tokens = TOKENS.to_vec();
-    for token in &answer.tokens {
-        let scores = scores(&small("llama"), &tokens);
-        let best = (0..scores.len()).max_by(|a, b| scores[*a].total_cmp(&scores[*b])).unwrap();
-        assert_eq!(best as u32, *token);
-        tokens.push(best as i64);
-    }
-    assert!(answer.tokens.len() > 3, "{:?}", answer.tokens);
+    assert_answers(&small("llama"));
+    // A pair that makes no token of the file is left alone.
+    let mut pairs = small("llama");
+    pairs.set("tokenizer.ggml.merges", 9, list(8, vec![text("a b")]));
+    let model = crate::Model::from_gguf_bytes(&pairs.bytes(), &Default::default()).unwrap();
+    assert_eq!(model.encode("ab").unwrap(), [0, 1]);
 }
 
 #[test]
@@ -451,9 +692,12 @@ fn wrong_files_are_errors() {
     let unknown = with(&|f| f.set("general.architecture", 8, text("rwkv")));
     assert!(unknown.contains("rwkv") && unknown.contains("qwen3"), "{unknown}");
     assert!(with(&|f| f.set("tokenizer.ggml.pre", 8, text("new"))).contains("\"new\""));
-    assert!(with(&|f| f.number("llama.expert_count", 8)).contains("expert_count"));
-    assert!(with(&|f| f.set("llama.rope.scaling.type", 8, text("longrope"))).contains("longrope"));
-    assert!(with(&|f| f.tensors[3].2 = 16).contains("kind 16"));
+    let more = with(&|f| f.tensor("blk.1.attn_sub_norm.weight", &[WIDTH], &[1.; WIDTH]));
+    assert!(more.contains("attn_sub_norm"), "{more}");
+    assert!(with(&|f| f.set("llama.rope.scaling.type", 8, text("new"))).contains("not known: new"));
+    assert!(with(&|f| f.number("llama.rope.dimension_count", 7)).contains("7 of 16"));
+    assert!(with(&|f| f.number("llama.attention.sliding_window", 7)).contains("sliding_window"));
+    assert!(with(&|f| f.tensors[3].2 = 19).contains("kind 19"));
     assert!(with(&|f| f.tensors[3].1 = vec![WIDTH / 2, 2 * WIDTH]).contains("rather than"));
     assert!(with(&|f| f.number("llama.attention.head_count", 0)).contains("0 heads"));
     assert!(with(&|f| f.number("llama.attention.head_count_kv", 3)).contains("shared"));
