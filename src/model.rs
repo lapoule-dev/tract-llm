@@ -66,7 +66,7 @@ pub struct Model {
     #[cfg_attr(not(feature = "template"), allow(dead_code))]
     pub(crate) template: Option<gguf::Template>,
     #[cfg(feature = "json")]
-    parsers: std::sync::OnceLock<llguidance::ParserFactory>,
+    parsers: std::sync::OnceLock<crate::grammar::Parsers>,
 }
 
 /// The names under which the end of an answer goes, in the families of models we know of.
@@ -191,9 +191,13 @@ impl Model {
 
     /// Made on the first use: it goes over the whole vocabulary.
     #[cfg(feature = "json")]
-    pub(crate) fn parsers(&self) -> Result<&llguidance::ParserFactory> {
+    pub(crate) fn parsers(&self) -> Result<&crate::grammar::Parsers> {
         if self.parsers.get().is_none() {
-            let _ = self.parsers.set(crate::grammar::factory(self)?);
+            let _ = self.parsers.set(crate::grammar::Parsers::new(
+                &self.tokenizer,
+                &self.end,
+                self.vocabulary,
+            )?);
         }
         self.parsers.get().context("Just made")
     }
