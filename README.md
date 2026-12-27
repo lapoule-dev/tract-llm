@@ -26,8 +26,8 @@ let answer = engine.generate(&request, |text| {
   or not. The file is all there is to have, or the first of its parts if it has several: the
   tokenizer and the chat template are in it. Models in the NNEF of tract load too, with
   `Model::load`.
-- **4-bit weights multiplied in integers**, with AVX-512 VNNI and AMX on x86, SDOT on ARM, and kept
-  on huge pages on Linux.
+- **Weights multiplied in integers**, with AVX-512 VNNI and AMX on x86, SDOT and I8MM on ARM, and
+  kept on huge pages on Linux.
 - **Speculative decoding with no second model**: what followed the same words before, in the prompt
   or in the answer, is guessed to follow again, and checked several tokens at once. The answer is
   the same, token for token. See `Request::guesses`.
@@ -134,8 +134,8 @@ in 32, see `Options::f32`. Nothing was measured on ARM yet: its kernels are test
   what the model takes in memory.
 - Layers that see a number of tokens back only, as those of Gemma 3, keep the keys and values of all
   tokens, and read those they see. The long factors of Phi, past its first length, are not used.
-- Weights of GGUF multiply in integers with AVX-512 VNNI or AMX only, but for Q4_0. Elsewhere they
-  are read as floats, which is slower.
+- Weights multiply in integers with AVX-512 VNNI or AMX on x86, and SDOT or I8MM on ARM. Other
+  processors, such as that of the Raspberry Pi 4, read them as floats, which is slower.
 - Beyond `Limits::caches`, requests wait: none of those being answered is put aside for another.
 - MCP servers are reached over stdio only, not over HTTP, and the server does not run tools itself:
   it hands calls to its client, as the API of OpenAI does.
