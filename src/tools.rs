@@ -217,7 +217,10 @@ impl Format {
                 });
                 let call = Grammar::Any(calls.collect());
                 let calls = match many {
-                    true => Grammar::List { item: Box::new(call), separator: ", ".into() },
+                    true => {
+                        let (item, separator) = (Box::new(call), ", ".into());
+                        Grammar::List { item, separator, min: 1, max: None }
+                    }
                     false => call,
                 };
                 (&["["], vec![tag("[".into(), calls, "]")], true)
