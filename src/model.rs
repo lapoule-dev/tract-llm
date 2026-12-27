@@ -202,6 +202,12 @@ impl Model {
         self.parsers.get().context("Just made")
     }
 
+    /// Tells whether answers can be held to a grammar. It is then ready for those to come.
+    #[cfg(feature = "json")]
+    pub fn check(&self, grammar: &crate::Grammar) -> Result<()> {
+        self.parsers()?.guide(grammar, false, "").map(|_| ())
+    }
+
     pub(crate) fn input(&self, tokens: &[u32]) -> Result<TValue> {
         let tokens: Vec<i64> = tokens.iter().map(|t| *t as i64).collect();
         let tensor = Tensor::from_shape(&[1, tokens.len()], &tokens)?;

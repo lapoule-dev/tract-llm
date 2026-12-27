@@ -11,6 +11,8 @@
   #talk { flex: 1; overflow-y: auto; padding: 24px 16px; }
   .turn { max-width: 720px; margin: 0 auto 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .user { padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; }
+  .thought:empty { display: none; }
+  .thought { opacity: .65; margin-bottom: 8px; }
   .note { font-size: 13px; opacity: .65; }
   form { border-top: 1px solid var(--line); padding: 12px 16px; }
   .bar { max-width: 720px; margin: 0 auto; display: flex; gap: 8px; align-items: end; }
@@ -48,7 +50,7 @@ $("form").onsubmit = async event => {
   $("text").value = "";
   add("user", text);
   messages.push({ role: "user", content: text });
-  const turn = add("assistant", ""), sent = messages;
+  const thought = add("thought", ""), turn = add("assistant", ""), sent = messages;
   running = new AbortController();
   $("send").textContent = "Stop";
   let answer = "";
@@ -66,6 +68,7 @@ $("form").onsubmit = async event => {
         if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
         const data = JSON.parse(line.slice(6));
         if (data.error) throw new Error(data.error.message);
+        thought.textContent += data.choices[0].delta.reasoning_content || "";
         answer += data.choices[0].delta.content || "";
         turn.textContent = answer;
         if (data.usage) {
