@@ -27,7 +27,7 @@ use tract_transformers::ops::moe_ffn::{ExpertLayout, GateMode, MoeFfn};
 use tract_transformers::ops::sdpa::Sdpa;
 use tract_transformers::ops::window_sdpa::WindowSdpa;
 
-use super::{Gguf, Info, Value};
+use super::{Gguf, Info, Value, small};
 
 /// What differs between the families that this file knows, and is not told by the tensors.
 struct Family {
@@ -323,6 +323,11 @@ impl<R: Read + Seek> Gguf<R> {
             12 => Box::new(Q4_K),
             13 => Box::new(Q5_K),
             14 => Box::new(Q6_K),
+            kind if small::block(kind).is_some() => {
+                let values = self.small(&info, name, rows.clone(), k)?;
+                let values = order.as_ref().map(|order| ordered(&values, order)).unwrap_or(values);
+                return in_blocks(Box::new(Q8_0), count * m, k, &shape, &Q8_0.quant_f32(&values)?);
+            }
             kind => bail!("{name} is of kind {kind}, which is not known how to read"),
         };
         let bytes = block_bytes(&*format, of, k)?;
@@ -335,6 +340,25 @@ impl<R: Read + Seek> Gguf<R> {
             blob = ordered(&blob, order);
         }
         in_blocks(format, count * m, k, &shape, &blob)
+    }
+}
+
+impl<R: Read + Seek> Gguf<R> {
+    /// Rows of weights in a format that is read as numbers.
+    fn small(&mut self, info: &Info, name: &str, rows: Range<usize>, k: usize) -> Result<Vec<f32>> {
+        let (len, bytes) = small::block(info.kind).context("Not such a format")?;
+        ensure!(k.is_multiple_of(len), "{name} has rows of {k}, in blocks of {len}");
+        let row = k / len * bytes;
+        let size = rows.len().checked_mul(row).context("Too large")?;
+        ensure!(size as u64 <= self.parts[info.part].end, "The file is cut short");
+        let mut blocks = vec![0; size];
+        let offset = info.offset.saturating_add((rows.start * row) as u64);
+        self.bytes(&Info { offset, ..info.clone() }, &mut blocks)?;
+        let mut values = vec![0.; volume(&[rows.len(), k])?];
+        for (from, to) in blocks.chunks_exact(bytes).zip(values.chunks_exact_mut(len)) {
+            small::read(info.kind, from, to);
+        }
+        Ok(values)
     }
 }
 

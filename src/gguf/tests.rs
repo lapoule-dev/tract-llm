@@ -648,6 +648,36 @@ fn weights_in_blocks() {
     }
 }
 
+/// Weights in a format that no kernel reads, and that are kept in 8 bits.
+#[test]
+fn weights_in_small_blocks() {
+    let mut file = small("llama");
+    let mut plain = file.clone();
+    let mut seed = 0;
+    for (to, floats) in file.tensors.iter_mut().zip(&mut plain.tensors) {
+        if to.1.len() < 2 {
+            continue;
+        }
+        let blocks = to.3.len() / 4 / 32;
+        seed += 1;
+        // IQ4_NL: a scale, then 32 codes in 4 bits.
+        let bytes = noise(200 + seed, blocks * 16);
+        let bytes: Vec<u8> = bytes.iter().map(|x| ((x + 0.5) * 256.) as u8).collect();
+        to.2 = 20;
+        to.3 = bytes.chunks(16).flat_map(|codes| [&[0u8, 0x1c][..], codes].concat()).collect();
+        let mut values = vec![0.; 32 * blocks];
+        for (from, to) in to.3.chunks(18).zip(values.chunks_mut(32)) {
+            small::read(20, from, to);
+        }
+        floats.3 = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    }
+    let expected = by_the_book(&plain, &TOKENS, true);
+    let largest = expected.iter().fold(0f32, |a, b| a.max(b.abs()));
+    for (found, expected) in scores(&file, &TOKENS).iter().zip(&expected) {
+        assert!((found - expected).abs() < 0.03 * largest, "{found} {expected}");
+    }
+}
+
 #[test]
 fn answers_come_with_no_other_file() {
     let bytes = small("llama").bytes();
