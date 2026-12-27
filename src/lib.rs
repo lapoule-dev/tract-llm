@@ -14,6 +14,8 @@
 //! # Ok(()) }
 //! ```
 
+#[cfg(all(feature = "template", feature = "json"))]
+pub mod agent;
 mod batch;
 #[cfg(feature = "template")]
 pub mod chat;
@@ -22,6 +24,8 @@ pub mod engine;
 mod gguf;
 #[cfg(feature = "json")]
 pub mod grammar;
+#[cfg(feature = "json")]
+pub mod mcp;
 pub mod model;
 pub mod prefix;
 pub mod sampler;
@@ -33,6 +37,8 @@ pub mod session;
 pub mod tools;
 mod writer;
 
+#[cfg(all(feature = "template", feature = "json"))]
+pub use agent::{Agent, Toolbox};
 #[cfg(feature = "template")]
 pub use chat::{ChatTemplate, Message, Prompting};
 pub use engine::{Answer, Engine, Finish, Limits, Request, Stats};
